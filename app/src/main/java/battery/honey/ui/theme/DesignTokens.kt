@@ -10,6 +10,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -66,6 +67,7 @@ object HoneyTypography {
         letterSpacing = 0.sp,
     )
     val value = TextStyle(
+        fontFamily = FontFamily.SansSerif,
         fontSize = 14.sp,
         lineHeight = 20.sp,
         fontWeight = FontWeight.SemiBold,
@@ -73,19 +75,22 @@ object HoneyTypography {
         fontFeatureSettings = "tnum",
     )
     val gaugeNumber = TextStyle(
-        fontSize = 22.sp,
+        fontFamily = FontFamily.SansSerif,
+        fontSize = 23.sp,
         lineHeight = 26.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = (-0.4).sp,
         fontFeatureSettings = "tnum",
     )
     val gaugeUnit = TextStyle(
+        fontFamily = FontFamily.SansSerif,
         fontSize = 11.sp,
         lineHeight = 14.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = 0.2.sp,
     )
     val gaugeScale = TextStyle(
+        fontFamily = FontFamily.SansSerif,
         fontSize = 10.sp,
         lineHeight = 12.sp,
         fontWeight = FontWeight.Medium,

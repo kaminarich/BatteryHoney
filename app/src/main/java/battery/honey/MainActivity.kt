@@ -948,20 +948,21 @@ private fun InstrumentGaugePod(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(128.dp),
+                    .height(100.dp),
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokeWidth = 6.5.dp.toPx()
-                    val tipOuterR = 4.5.dp.toPx()
-                    val topInset = tipOuterR + 3.dp.toPx()
-                    val bottomLabelReserve = 20.dp.toPx()
+                    val strokeWidth = 6.dp.toPx()
+                    val tipOuterR = 4.4.dp.toPx() // 8.8dp diameter = 1.47x stroke width (ring included)
+                    val tipInnerR = 1.8.dp.toPx()
+                    val edgeMargin = tipOuterR + 1.dp.toPx()
 
-                    val maxRWidth = (size.width - strokeWidth - tipOuterR * 2f) / 2f
-                    val maxRHeight = (size.height - topInset - bottomLabelReserve) / 1.5f
+                    val maxRWidth = (size.width - edgeMargin * 2f) / 2f
+                    val maxRHeight = (size.height - edgeMargin * 2f) / 1.5f
                     val radius = minOf(maxRWidth, maxRHeight).coerceAtLeast(24.dp.toPx())
 
                     val cx = size.width / 2f
-                    val cy = topInset + radius
+                    // Anchor arc ends tightly to bottom of dial box so scale labels sit directly underneath
+                    val cy = size.height - edgeMargin - radius * 0.5f
                     val arcTopLeft = Offset(cx - radius, cy - radius)
                     val arcSize = Size(radius * 2f, radius * 2f)
 
@@ -1049,16 +1050,11 @@ private fun InstrumentGaugePod(
                         }
                     }
 
-                    // 4. Crisp indicator dot at the current value tip
+                    // 4. Proportional tip indicator dot (1.47x stroke width, accent ring + crisp white core)
                     val tipAngleRad = Math.toRadians((GAUGE_START_ANGLE + sweep).toDouble())
                     val tipCenter = Offset(
                         x = cx + radius * cos(tipAngleRad).toFloat(),
                         y = cy + radius * sin(tipAngleRad).toFloat(),
-                    )
-                    drawCircle(
-                        color = animatedAccent.copy(alpha = if (tokens.isDark) 0.24f else 0.18f),
-                        radius = 6.5.dp.toPx(),
-                        center = tipCenter,
                     )
                     drawCircle(
                         color = animatedAccent,
@@ -1067,17 +1063,16 @@ private fun InstrumentGaugePod(
                     )
                     drawCircle(
                         color = Color.White,
-                        radius = 2.2.dp.toPx(),
+                        radius = tipInnerR,
                         center = tipCenter,
                     )
                 }
 
-                // Center hierarchy: large value + small unit
+                // Center hierarchy: optically centered value + baseline-aligned unit
                 Row(
                     modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(top = 6.dp),
-                    verticalAlignment = Alignment.Bottom,
+                        .align(Alignment.TopCenter)
+                        .padding(top = 48.dp),
                 ) {
                     Text(
                         text = valueNumber,
@@ -1085,40 +1080,41 @@ private fun InstrumentGaugePod(
                         color = tokens.textPrimary,
                         maxLines = 1,
                         softWrap = false,
+                        modifier = Modifier.alignByBaseline(),
                     )
                     if (valueUnit.isNotEmpty()) {
+                        Spacer(Modifier.width(2.dp))
                         Text(
                             text = valueUnit,
                             style = HoneyTypography.gaugeUnit,
                             color = tokens.textSecondary,
                             maxLines = 1,
                             softWrap = false,
-                            modifier = Modifier.padding(start = 2.dp, bottom = 3.dp),
+                            modifier = Modifier.alignByBaseline(),
                         )
                     }
                 }
+            }
 
-                // Min / Max scale end labels tucked beneath the arc endpoints
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = minLabel,
-                        style = HoneyTypography.gaugeScale,
-                        color = tokens.textMuted,
-                        maxLines = 1,
-                    )
-                    Text(
-                        text = maxLabel,
-                        style = HoneyTypography.gaugeScale,
-                        color = tokens.textMuted,
-                        maxLines = 1,
-                    )
-                }
+            // Min / Max scale end labels tucked directly under the arc tips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp, start = 4.dp, end = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = minLabel,
+                    style = HoneyTypography.gaugeScale,
+                    color = tokens.textMuted,
+                    maxLines = 1,
+                )
+                Text(
+                    text = maxLabel,
+                    style = HoneyTypography.gaugeScale,
+                    color = tokens.textMuted,
+                    maxLines = 1,
+                )
             }
 
             Spacer(Modifier.height(HoneySpacing.xs))
