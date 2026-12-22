@@ -17,12 +17,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -89,12 +87,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -115,7 +115,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 internal data class BatteryTelemetry(
     val capacity: Int = 0,
@@ -371,8 +373,12 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
             val (bat, cpu) = withContext(Dispatchers.IO) {
                 readBatteryTelemetry(context) to readCpuPolicyTelemetry()
             }
-            batteryTelemetry = bat
-            cpuTelemetry = cpu
+            if (bat.capacity > 0 || batteryTelemetry.capacity == 0) {
+                batteryTelemetry = bat
+            }
+            if (cpu.policyCount > 0 || cpuTelemetry.policyCount == 0) {
+                cpuTelemetry = cpu
+            }
             delay(1500L)
         }
     }
@@ -842,61 +848,83 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
     }
 }
 
+private const val GAUGE_START_ANGLE = 150f
+private const val GAUGE_SWEEP_ANGLE = 240f
+private const val GAUGE_TICK_COUNT = 20
+
 @Composable
 private fun GaugeCluster(
     battery: BatteryTelemetry,
     cpu: CpuTelemetry,
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "gaugeGradient")
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 7000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "gaugeGradientRotation"
-    )
+    val tokens = LocalHoneyTokens.current
+    val isLowBattery = battery.capacity in 1..15
+    val currentSign = if (battery.currentMa >= 0) "+" else ""
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(HoneySpacing.sm)
     ) {
-        val currentSign = if (battery.currentMa >= 0) "+" else ""
-        GaugePod(
+        InstrumentGaugePod(
             title = "BATTERY",
             progress = battery.capacity / 100f,
-            valueText = "${battery.capacity}%",
+            valueNumber = "${battery.capacity}",
+            valueUnit = "%",
+            minLabel = "0%",
+            maxLabel = "100%",
             subText = "$currentSign${battery.currentMa} mA",
-            rotation = rotation,
+            accentColor = if (isLowBattery) tokens.danger else tokens.accent,
+            accentEndColor = if (isLowBattery) tokens.warning else tokens.accentSecondary,
             modifier = Modifier.weight(1f)
         )
-        GaugePod(
+        InstrumentGaugePod(
             title = "CPU",
             progress = cpu.utilizationPercent / 100f,
-            valueText = "${formatGhz(cpu.currentKhz)} GHz",
+            valueNumber = formatGhz(cpu.currentKhz),
+            valueUnit = "GHz",
+            minLabel = "0",
+            maxLabel = if (cpu.maxKhz > 0L) "${formatGhz(cpu.maxKhz)} GHz" else "--",
             subText = if (cpu.policyCount > 0) "${cpu.policyCount} clusters · max ${formatGhz(cpu.maxKhz)}" else "Reading sysfs...",
-            rotation = rotation,
+            accentColor = tokens.accent,
+            accentEndColor = tokens.accentSecondary,
             modifier = Modifier.weight(1f)
         )
     }
 }
 
 @Composable
-private fun GaugePod(
+private fun InstrumentGaugePod(
     title: String,
     progress: Float,
-    valueText: String,
+    valueNumber: String,
+    valueUnit: String,
+    minLabel: String,
+    maxLabel: String,
     subText: String,
-    rotation: Float,
+    accentColor: Color,
+    accentEndColor: Color,
     modifier: Modifier = Modifier,
 ) {
     val tokens = LocalHoneyTokens.current
     val animatedProgress by animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
-        animationSpec = tween(durationMillis = 450),
-        label = "gaugeValue"
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = 95f,
+        ),
+        label = "instrumentGaugeProgress"
     )
+    val animatedAccent by animateColorAsState(
+        targetValue = accentColor,
+        animationSpec = tween(durationMillis = 320),
+        label = "instrumentGaugeAccent"
+    )
+    val animatedAccentEnd by animateColorAsState(
+        targetValue = accentEndColor,
+        animationSpec = tween(durationMillis = 320),
+        label = "instrumentGaugeAccentEnd"
+    )
+
     Card(
         shape = HoneyShapes.card,
         colors = CardDefaults.cardColors(containerColor = tokens.surface),
@@ -915,50 +943,192 @@ private fun GaugePod(
                 style = HoneyTypography.sectionLabel,
                 color = tokens.textMuted,
             )
-            Spacer(Modifier.height(HoneySpacing.sm))
+            Spacer(Modifier.height(HoneySpacing.xs))
+
             Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(112.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(128.dp),
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokeWidth = 10.dp.toPx()
-                    val diameter = size.minDimension - strokeWidth
-                    val topLeft = Offset(strokeWidth / 2f, strokeWidth / 2f)
-                    val arcSize = Size(diameter, diameter)
+                    val strokeWidth = 6.5.dp.toPx()
+                    val tipOuterR = 4.5.dp.toPx()
+                    val topInset = tipOuterR + 3.dp.toPx()
+                    val bottomLabelReserve = 20.dp.toPx()
 
+                    val maxRWidth = (size.width - strokeWidth - tipOuterR * 2f) / 2f
+                    val maxRHeight = (size.height - topInset - bottomLabelReserve) / 1.5f
+                    val radius = minOf(maxRWidth, maxRHeight).coerceAtLeast(24.dp.toPx())
+
+                    val cx = size.width / 2f
+                    val cy = topInset + radius
+                    val arcTopLeft = Offset(cx - radius, cy - radius)
+                    val arcSize = Size(radius * 2f, radius * 2f)
+
+                    // 1. Concentric tick ring inside the track (5 major, 16 minor)
+                    val tickOuterR = radius - strokeWidth / 2f - 4.5.dp.toPx()
+                    val majorLen = 5.5.dp.toPx()
+                    val minorLen = 3.dp.toPx()
+                    val majorStroke = 1.5.dp.toPx()
+                    val minorStroke = 1.dp.toPx()
+
+                    val inactiveMajorColor = if (tokens.isDark) {
+                        tokens.outlineStrong.copy(alpha = 0.95f)
+                    } else {
+                        tokens.textMuted.copy(alpha = 0.44f)
+                    }
+                    val inactiveMinorColor = if (tokens.isDark) {
+                        tokens.outlineStrong.copy(alpha = 0.55f)
+                    } else {
+                        tokens.textMuted.copy(alpha = 0.24f)
+                    }
+
+                    for (i in 0..GAUGE_TICK_COUNT) {
+                        val frac = i.toFloat() / GAUGE_TICK_COUNT.toFloat()
+                        val angleDeg = GAUGE_START_ANGLE + frac * GAUGE_SWEEP_ANGLE
+                        val rad = Math.toRadians(angleDeg.toDouble())
+                        val cosA = cos(rad).toFloat()
+                        val sinA = sin(rad).toFloat()
+                        val isMajor = i % 5 == 0
+                        val isReached = frac <= animatedProgress + 0.005f
+                        val innerR = tickOuterR - if (isMajor) majorLen else minorLen
+
+                        val tickColor = when {
+                            isReached && isMajor -> animatedAccent.copy(alpha = if (tokens.isDark) 0.85f else 0.78f)
+                            isReached -> animatedAccent.copy(alpha = if (tokens.isDark) 0.42f else 0.36f)
+                            isMajor -> inactiveMajorColor
+                            else -> inactiveMinorColor
+                        }
+
+                        drawLine(
+                            color = tickColor,
+                            start = Offset(cx + innerR * cosA, cy + innerR * sinA),
+                            end = Offset(cx + tickOuterR * cosA, cy + tickOuterR * sinA),
+                            strokeWidth = if (isMajor) majorStroke else minorStroke,
+                            cap = StrokeCap.Round,
+                        )
+                    }
+
+                    // 2. Thin neutral track with rounded caps
                     drawArc(
-                        color = tokens.accentContainer,
-                        startAngle = 135f,
-                        sweepAngle = 270f,
+                        color = if (tokens.isDark) {
+                            tokens.outlineStrong.copy(alpha = 0.62f)
+                        } else {
+                            tokens.outlineStrong.copy(alpha = 0.76f)
+                        },
+                        startAngle = GAUGE_START_ANGLE,
+                        sweepAngle = GAUGE_SWEEP_ANGLE,
                         useCenter = false,
-                        topLeft = topLeft,
+                        topLeft = arcTopLeft,
                         size = arcSize,
                         style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
                     )
-                    rotate(degrees = rotation) {
-                        drawArc(
-                            brush = Brush.sweepGradient(colors = tokens.gaugeGradient),
-                            startAngle = 135f - rotation,
-                            sweepAngle = 270f * animatedProgress,
-                            useCenter = false,
-                            topLeft = topLeft,
-                            size = arcSize,
-                            style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+
+                    // 3. Value arc in profile accent with subtle directional gradient
+                    val sweep = (GAUGE_SWEEP_ANGLE * animatedProgress).coerceAtLeast(0f)
+                    if (sweep > 0.5f) {
+                        val startShade = lerp(animatedAccent, Color.Black, if (tokens.isDark) 0.14f else 0.10f)
+                        val arcBrush = Brush.sweepGradient(
+                            0.0f to startShade,
+                            0.40f to animatedAccent,
+                            0.67f to animatedAccentEnd,
+                            0.74f to animatedAccentEnd,
+                            1.0f to startShade,
+                            center = Offset(cx, cy),
+                        )
+                        rotate(degrees = GAUGE_START_ANGLE, pivot = Offset(cx, cy)) {
+                            drawArc(
+                                brush = arcBrush,
+                                startAngle = 0f,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = arcTopLeft,
+                                size = arcSize,
+                                style = Stroke(width = strokeWidth, cap = StrokeCap.Round)
+                            )
+                        }
+                    }
+
+                    // 4. Crisp indicator dot at the current value tip
+                    val tipAngleRad = Math.toRadians((GAUGE_START_ANGLE + sweep).toDouble())
+                    val tipCenter = Offset(
+                        x = cx + radius * cos(tipAngleRad).toFloat(),
+                        y = cy + radius * sin(tipAngleRad).toFloat(),
+                    )
+                    drawCircle(
+                        color = animatedAccent.copy(alpha = if (tokens.isDark) 0.24f else 0.18f),
+                        radius = 6.5.dp.toPx(),
+                        center = tipCenter,
+                    )
+                    drawCircle(
+                        color = animatedAccent,
+                        radius = tipOuterR,
+                        center = tipCenter,
+                    )
+                    drawCircle(
+                        color = Color.White,
+                        radius = 2.2.dp.toPx(),
+                        center = tipCenter,
+                    )
+                }
+
+                // Center hierarchy: large value + small unit
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(top = 6.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Text(
+                        text = valueNumber,
+                        style = HoneyTypography.gaugeNumber,
+                        color = tokens.textPrimary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    if (valueUnit.isNotEmpty()) {
+                        Text(
+                            text = valueUnit,
+                            style = HoneyTypography.gaugeUnit,
+                            color = tokens.textSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(start = 2.dp, bottom = 3.dp),
                         )
                     }
                 }
-                Text(
-                    text = valueText,
-                    style = HoneyTypography.gaugeValue,
-                    color = tokens.textPrimary,
-                )
+
+                // Min / Max scale end labels tucked beneath the arc endpoints
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = minLabel,
+                        style = HoneyTypography.gaugeScale,
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = maxLabel,
+                        style = HoneyTypography.gaugeScale,
+                        color = tokens.textMuted,
+                        maxLines = 1,
+                    )
+                }
             }
+
             Spacer(Modifier.height(HoneySpacing.xs))
             Text(
                 text = subText,
-                style = HoneyTypography.caption,
+                style = HoneyTypography.caption.copy(fontFeatureSettings = "tnum"),
                 color = tokens.textSecondary,
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1034,7 +1204,7 @@ private fun GlassSlider(
                 cap = StrokeCap.Round
             )
             drawCircle(
-                color = tokens.surface,
+                color = Color.White,
                 radius = 12.dp.toPx(),
                 center = Offset(thumbX, cy)
             )

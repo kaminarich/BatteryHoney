@@ -72,11 +72,24 @@ object HoneyTypography {
         letterSpacing = 0.sp,
         fontFeatureSettings = "tnum",
     )
-    val gaugeValue = TextStyle(
-        fontSize = 20.sp,
-        lineHeight = 24.sp,
+    val gaugeNumber = TextStyle(
+        fontSize = 22.sp,
+        lineHeight = 26.sp,
         fontWeight = FontWeight.Bold,
-        letterSpacing = (-0.3).sp,
+        letterSpacing = (-0.4).sp,
+        fontFeatureSettings = "tnum",
+    )
+    val gaugeUnit = TextStyle(
+        fontSize = 11.sp,
+        lineHeight = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.2.sp,
+    )
+    val gaugeScale = TextStyle(
+        fontSize = 10.sp,
+        lineHeight = 12.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.sp,
         fontFeatureSettings = "tnum",
     )
     val caption = TextStyle(
