@@ -77,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -433,121 +434,13 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                     .navigationBarsPadding()
                     .padding(horizontal = HoneySpacing.md, vertical = HoneySpacing.md)
             ) {
-                // Hero Banner Card
-                Card(
-                    shape = HoneyShapes.card,
-                    border = tokens.cardBorder,
-                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(176.dp)
-                        .clickable { bannerLauncher.launch("image/*") }
-                ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        val bannerFile = File("${RootUtils.BANNER_PATH}/default.webp")
-                        val modelData: Any = if (bannerFile.exists()) {
-                            bannerFile
-                        } else {
-                            "file:///android_asset/banner/default.webp"
-                        }
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(modelData)
-                                .memoryCachePolicy(CachePolicy.DISABLED)
-                                .diskCachePolicy(CachePolicy.DISABLED)
-                                .setParameter("v", bannerVersion, memoryCacheKey = null)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = "Banner",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        colors = listOf(
-                                            Color.Black.copy(alpha = 0.25f),
-                                            Color.Black.copy(alpha = 0.72f)
-                                        )
-                                    )
-                                )
-                        )
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(HoneySpacing.md),
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                val statusText = when {
-                                    !isServiceOn -> "Service inactive"
-                                    daemonOnline -> "Native controller online"
-                                    else -> "Controller starting"
-                                }
-                                Surface(
-                                    shape = HoneyShapes.pill,
-                                    color = Color.Black.copy(alpha = 0.48f),
-                                    border = BorderStroke(1.dp, tokens.accentBorder)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(
-                                            horizontal = HoneySpacing.sm,
-                                            vertical = HoneySpacing.xxs + 2.dp
-                                        ),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(if (daemonOnline) tokens.accent else tokens.neutralDot)
-                                        )
-                                        Spacer(Modifier.width(HoneySpacing.xs))
-                                        Text(
-                                            text = statusText,
-                                            style = HoneyTypography.caption.copy(fontWeight = FontWeight.Medium),
-                                            color = Color.White,
-                                        )
-                                    }
-                                }
-
-                                Surface(
-                                    shape = CircleShape,
-                                    color = Color.Black.copy(alpha = 0.38f),
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Wallpaper,
-                                            contentDescription = "Change banner",
-                                            tint = Color.White.copy(alpha = 0.9f),
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Battery Honey",
-                                    style = HoneyTypography.heroTitle,
-                                    color = Color.White,
-                                )
-                                Text(
-                                    text = "v8.1 Awaken · Cluster-aware CPU & charging engine",
-                                    style = HoneyTypography.caption,
-                                    color = Color.White.copy(alpha = 0.84f)
-                                )
-                            }
-                        }
-                    }
-                }
+                HeroBannerCard(
+                    context = context,
+                    bannerVersion = bannerVersion,
+                    isServiceOn = isServiceOn,
+                    daemonOnline = daemonOnline,
+                    onPickBanner = { bannerLauncher.launch("image/*") },
+                )
 
                 Spacer(Modifier.height(HoneySpacing.sm))
 
@@ -843,6 +736,165 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                 }
 
                 Spacer(Modifier.height(HoneySpacing.lg))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeroBannerCard(
+    context: Context,
+    bannerVersion: Int,
+    isServiceOn: Boolean,
+    daemonOnline: Boolean,
+    onPickBanner: () -> Unit,
+) {
+    val tokens = LocalHoneyTokens.current
+    val statusText = when {
+        !isServiceOn -> "Service inactive"
+        daemonOnline -> "Native controller online"
+        else -> "Controller starting"
+    }
+    val statusDotColor = when {
+        daemonOnline -> tokens.accent
+        isServiceOn -> tokens.accent.copy(alpha = 0.78f)
+        else -> tokens.accent.copy(alpha = 0.42f)
+    }
+
+    Card(
+        shape = HoneyShapes.card,
+        border = tokens.cardBorder,
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(188.dp)
+            .clickable { onPickBanner() }
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            val bannerFile = File("${RootUtils.BANNER_PATH}/default.webp")
+            val modelData: Any = if (bannerFile.exists()) {
+                bannerFile
+            } else {
+                "file:///android_asset/banner/default.webp"
+            }
+
+            // Right-biased crop preserves the full character & trims blank left margin
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(modelData)
+                    .memoryCachePolicy(CachePolicy.DISABLED)
+                    .diskCachePolicy(CachePolicy.DISABLED)
+                    .setParameter("v", bannerVersion, memoryCacheKey = null)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = "Banner",
+                contentScale = ContentScale.Crop,
+                alignment = BiasAlignment(horizontalBias = 0.72f, verticalBias = -0.25f),
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Directional reading scrim: keeps character vibrant on upper-right while anchoring text on bottom-left
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xFF0A0D12).copy(alpha = 0.46f),
+                            0.38f to Color(0xFF0A0D12).copy(alpha = 0.18f),
+                            0.62f to Color.Transparent,
+                            1.0f to Color.Transparent,
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.42f to Color.Transparent,
+                            0.68f to Color(0xFF0A0D12).copy(alpha = 0.42f),
+                            1.0f to Color(0xFF0A0D12).copy(alpha = 0.84f),
+                        )
+                    )
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(HoneySpacing.md),
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                // Status pill cleanly integrated in top-left negative space
+                Surface(
+                    shape = HoneyShapes.pill,
+                    color = Color(0xFF0E1115).copy(alpha = 0.68f),
+                    border = BorderStroke(1.dp, tokens.accentBorder)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(
+                            horizontal = HoneySpacing.sm,
+                            vertical = HoneySpacing.xxs + 2.dp
+                        ),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
+                        )
+                        Spacer(Modifier.width(HoneySpacing.xs))
+                        Text(
+                            text = statusText,
+                            style = HoneyTypography.caption.copy(fontWeight = FontWeight.Medium),
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
+                }
+
+                // Bottom title block + unobtrusive banner-picker button aligned on bottom-right scrim
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Battery Honey",
+                            style = HoneyTypography.heroTitle,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "v8.1 Awaken · Cluster-aware CPU & charging engine",
+                            style = HoneyTypography.caption,
+                            color = Color.White.copy(alpha = 0.86f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.width(HoneySpacing.sm))
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFF0E1115).copy(alpha = 0.56f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.Wallpaper,
+                                contentDescription = "Change banner",
+                                tint = Color.White.copy(alpha = 0.92f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
