@@ -11,6 +11,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -75,12 +77,14 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -88,11 +92,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -543,12 +550,8 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                     }
 
                     Spacer(Modifier.height(HoneySpacing.md))
-                    SettingValueRow(
+                    PhysicalLimitSlider(
                         label = "Standby CPU limit (power.txt)",
-                        value = if (standbyPowerValue.roundToInt() >= 100) "Unrestricted" else "${standbyPowerValue.roundToInt()}%",
-                    )
-                    Spacer(Modifier.height(HoneySpacing.xs))
-                    GlassSlider(
                         value = standbyPowerValue,
                         onValueChange = { standbyPowerValue = it },
                         onValueChangeFinished = {
@@ -564,17 +567,16 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             }
                         },
                         valueRange = 30f..100f,
-                        steps = 14,
-                        enabled = isServiceOn
+                        minLabel = "30%",
+                        maxLabel = "100%",
+                        anchorPoints = setOf(30, 50, 75),
+                        unrestrictedAtMax = true,
+                        enabled = isServiceOn,
                     )
 
                     Spacer(Modifier.height(HoneySpacing.md))
-                    SettingValueRow(
+                    PhysicalLimitSlider(
                         label = "Screen-on CPU limit",
-                        value = if (cpuPowerValue.roundToInt() >= 100) "Unrestricted" else "${cpuPowerValue.roundToInt()}%",
-                    )
-                    Spacer(Modifier.height(HoneySpacing.xs))
-                    GlassSlider(
                         value = cpuPowerValue,
                         onValueChange = { cpuPowerValue = it },
                         onValueChangeFinished = {
@@ -586,8 +588,11 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             }
                         },
                         valueRange = 30f..100f,
-                        steps = 7,
-                        enabled = isServiceOn
+                        minLabel = "30%",
+                        maxLabel = "100%",
+                        anchorPoints = emptySet(),
+                        unrestrictedAtMax = true,
+                        enabled = isServiceOn,
                     )
                 }
 
@@ -621,12 +626,8 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                     }
                 ) {
                     Spacer(Modifier.height(HoneySpacing.md))
-                    SettingValueRow(
+                    PhysicalLimitSlider(
                         label = "Stop charging at",
-                        value = "${autoCutValue.roundToInt()}%",
-                    )
-                    Spacer(Modifier.height(HoneySpacing.xs))
-                    GlassSlider(
                         value = autoCutValue,
                         onValueChange = { autoCutValue = it },
                         onValueChangeFinished = {
@@ -638,8 +639,11 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             }
                         },
                         valueRange = 10f..99f,
-                        steps = 89,
-                        enabled = isServiceOn
+                        minLabel = "10%",
+                        maxLabel = "99%",
+                        anchorPoints = emptySet(),
+                        unrestrictedAtMax = false,
+                        enabled = isServiceOn,
                     )
                 }
 
@@ -1182,85 +1186,413 @@ private fun InstrumentGaugePod(
     }
 }
 
+private fun applyAnchorMagnet(
+    rawPercent: Float,
+    minInt: Int,
+    maxInt: Int,
+    anchors: Set<Int>,
+): Float {
+    val clamped = rawPercent.coerceIn(minInt.toFloat(), maxInt.toFloat())
+    if (anchors.isEmpty()) return clamped
+    val nearest = anchors.minByOrNull { abs(clamped - it) } ?: return clamped
+    val delta = clamped - nearest
+    val absDelta = abs(delta)
+    val captureRadius = 0.65f
+    val influenceRadius = 1.65f
+    if (absDelta <= captureRadius) return nearest.toFloat()
+    if (absDelta >= influenceRadius) return clamped
+    val s = (absDelta - captureRadius) / (influenceRadius - captureRadius)
+    val smooth = s * s * (3f - 2f * s)
+    val dir = if (delta >= 0f) 1f else -1f
+    return (nearest + dir * influenceRadius * smooth).coerceIn(minInt.toFloat(), maxInt.toFloat())
+}
+
 @Composable
-private fun GlassSlider(
+private fun PhysicalLimitSlider(
+    label: String,
     value: Float,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
-    steps: Int,
-    enabled: Boolean,
+    minLabel: String,
+    maxLabel: String,
+    anchorPoints: Set<Int> = emptySet(),
+    unrestrictedAtMax: Boolean = false,
+    enabled: Boolean = true,
 ) {
     val tokens = LocalHoneyTokens.current
-    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1f)
-    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val context = LocalContext.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
 
-    fun snapFromFraction(f: Float): Float {
-        val raw = valueRange.start + f.coerceIn(0f, 1f) * span
-        return if (steps > 0) {
-            val stepSize = span / steps
-            (valueRange.start + ((raw - valueRange.start) / stepSize).roundToInt() * stepSize)
-                .coerceIn(valueRange.start, valueRange.endInclusive)
+    val minInt = valueRange.start.roundToInt()
+    val maxInt = valueRange.endInclusive.roundToInt()
+    val span = (maxInt - minInt).coerceAtLeast(1).toFloat()
+    val externalFraction = ((value - minInt) / span).coerceIn(0f, 1f)
+
+    val reducedMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) == 0f
+        }.getOrDefault(false)
+    }
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragTargetFraction by remember { mutableFloatStateOf(externalFraction) }
+    var lastTickedInt by remember { mutableIntStateOf(value.roundToInt().coerceIn(minInt, maxInt)) }
+
+    val thumbFractionAnim = remember { Animatable(externalFraction) }
+    val tickBounceAnim = remember { Animatable(0f) }
+
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    val currentOnFinished by rememberUpdatedState(onValueChangeFinished)
+    val currentReducedMotion by rememberUpdatedState(reducedMotion)
+    val currentAnchors by rememberUpdatedState(anchorPoints)
+
+    // Smoothly chase finger during drag with sticky damped spring (or linear snap under reduced motion)
+    LaunchedEffect(dragTargetFraction, isDragging, reducedMotion) {
+        if (!isDragging) return@LaunchedEffect
+        if (reducedMotion) {
+            thumbFractionAnim.snapTo(dragTargetFraction)
         } else {
-            raw.coerceIn(valueRange.start, valueRange.endInclusive)
+            thumbFractionAnim.animateTo(
+                targetValue = dragTargetFraction,
+                animationSpec = spring(
+                    dampingRatio = 0.66f,
+                    stiffness = 520f,
+                ),
+            )
         }
     }
 
-    Box(
+    // Programmatic changes (e.g. tapping Powersave/Balance/Responsive or tapping track): expressive spring glide + settle
+    LaunchedEffect(value, isDragging, reducedMotion) {
+        if (isDragging) return@LaunchedEffect
+        val clampedInt = value.roundToInt().coerceIn(minInt, maxInt)
+        lastTickedInt = clampedInt
+        val target = ((clampedInt - minInt) / span).coerceIn(0f, 1f)
+        dragTargetFraction = target
+        if (reducedMotion) {
+            thumbFractionAnim.snapTo(target)
+        } else {
+            thumbFractionAnim.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = 0.60f,
+                    stiffness = 280f,
+                ),
+            )
+        }
+    }
+
+    val thumbDragScale by animateFloatAsState(
+        targetValue = if (isDragging && !reducedMotion) 1.15f else 1f,
+        animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.62f, stiffness = 420f),
+        label = "sliderThumbDragScale",
+    )
+    val pillScale by animateFloatAsState(
+        targetValue = if (isDragging && !reducedMotion) 1.09f else 1f,
+        animationSpec = if (reducedMotion) tween(0) else spring(dampingRatio = 0.62f, stiffness = 420f),
+        label = "sliderPillScale",
+    )
+
+    fun fireTickFeedback(percent: Int) {
+        val isAnchor = percent in currentAnchors
+        val hapticConst = if (isAnchor) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.KEYBOARD_TAP
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+            } else {
+                HapticFeedbackConstants.CLOCK_TICK
+            }
+        }
+        view.performHapticFeedback(hapticConst)
+
+        if (!currentReducedMotion) {
+            scope.launch {
+                tickBounceAnim.snapTo(if (isAnchor) 0.11f else 0.055f)
+                tickBounceAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = if (isAnchor) 0.48f else 0.54f,
+                        stiffness = if (isAnchor) 760f else 900f,
+                    ),
+                )
+            }
+        }
+    }
+
+    // Live value derived directly from animated spring position so pill counts smoothly with thumb
+    val animatedPercent = (minInt + thumbFractionAnim.value * span)
+        .roundToInt()
+        .coerceIn(minInt, maxInt)
+    val pillText = if (unrestrictedAtMax && animatedPercent >= maxInt) {
+        "Unrestricted"
+    } else {
+        "$animatedPercent%"
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(34.dp)
             .alpha(if (enabled) 1f else 0.45f)
-            .pointerInput(enabled, valueRange, steps) {
-                if (!enabled) return@pointerInput
-                detectTapGestures { offset ->
-                    val next = snapFromFraction(offset.x / size.width.toFloat())
-                    onValueChange(next)
-                    onValueChangeFinished()
-                }
-            }
-            .pointerInput(enabled, valueRange, steps) {
-                if (!enabled) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragEnd = { onValueChangeFinished() },
-                    onDragCancel = { onValueChangeFinished() }
-                ) { change, _ ->
-                    change.consume()
-                    val next = snapFromFraction(change.position.x / size.width.toFloat())
-                    onValueChange(next)
-                }
-            },
-        contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val trackH = 10.dp.toPx()
-            val cy = size.height / 2f
-            val r = trackH / 2f
-            drawLine(
-                color = tokens.outlineStrong,
-                start = Offset(r, cy),
-                end = Offset(size.width - r, cy),
-                strokeWidth = trackH,
-                cap = StrokeCap.Round
+        // Label + live animated percentage pill
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = HoneyTypography.label,
+                color = tokens.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = HoneySpacing.sm),
             )
-            val thumbX = r + fraction * (size.width - 2f * r)
-            drawLine(
-                color = tokens.accent,
-                start = Offset(r, cy),
-                end = Offset(thumbX, cy),
-                strokeWidth = trackH,
-                cap = StrokeCap.Round
+            Surface(
+                shape = HoneyShapes.pill,
+                color = tokens.accentContainer,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (isDragging) tokens.accentBorder else Color.Transparent,
+                ),
+                modifier = Modifier.graphicsLayer {
+                    scaleX = pillScale
+                    scaleY = pillScale
+                },
+            ) {
+                Text(
+                    text = pillText,
+                    style = HoneyTypography.value,
+                    color = tokens.onAccentContainer,
+                    maxLines = 1,
+                    modifier = Modifier.padding(
+                        horizontal = HoneySpacing.sm,
+                        vertical = HoneySpacing.xxs,
+                    ),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(HoneySpacing.xxs))
+
+        // Tactile pill track + physical spring thumb
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .pointerInput(enabled, minInt, maxInt) {
+                    if (!enabled) return@pointerInput
+
+                    fun xToRawFraction(x: Float): Float {
+                        val trackLeft = 4.dp.toPx()
+                        val trackRight = size.width.toFloat() - 4.dp.toPx()
+                        val baseThumbR = 10.dp.toPx()
+                        val minThumbX = maxOf(
+                            trackLeft + 26.dp.toPx(),
+                            trackLeft + (trackRight - trackLeft) * 0.13f,
+                        )
+                        val maxThumbX = trackRight - baseThumbR
+                        val travel = (maxThumbX - minThumbX).coerceAtLeast(1f)
+                        return ((x - minThumbX) / travel).coerceIn(0f, 1f)
+                    }
+
+                    detectTapGestures { offset ->
+                        val rawPercent = minInt + xToRawFraction(offset.x) * span
+                        val warped = applyAnchorMagnet(rawPercent, minInt, maxInt, currentAnchors)
+                        val snapped = warped.roundToInt().coerceIn(minInt, maxInt)
+                        lastTickedInt = snapped
+                        fireTickFeedback(snapped)
+                        currentOnValueChange(snapped.toFloat())
+                        currentOnFinished()
+                    }
+                }
+                .pointerInput(enabled, minInt, maxInt) {
+                    if (!enabled) return@pointerInput
+
+                    fun xToRawFraction(x: Float): Float {
+                        val trackLeft = 4.dp.toPx()
+                        val trackRight = size.width.toFloat() - 4.dp.toPx()
+                        val baseThumbR = 10.dp.toPx()
+                        val minThumbX = maxOf(
+                            trackLeft + 26.dp.toPx(),
+                            trackLeft + (trackRight - trackLeft) * 0.13f,
+                        )
+                        val maxThumbX = trackRight - baseThumbR
+                        val travel = (maxThumbX - minThumbX).coerceAtLeast(1f)
+                        return ((x - minThumbX) / travel).coerceIn(0f, 1f)
+                    }
+
+                    fun handleDragX(x: Float) {
+                        val rawPercent = minInt + xToRawFraction(x) * span
+                        val warped = applyAnchorMagnet(rawPercent, minInt, maxInt, currentAnchors)
+                        val snapped = warped.roundToInt().coerceIn(minInt, maxInt)
+                        dragTargetFraction = ((warped - minInt) / span).coerceIn(0f, 1f)
+                        if (snapped != lastTickedInt) {
+                            lastTickedInt = snapped
+                            fireTickFeedback(snapped)
+                            currentOnValueChange(snapped.toFloat())
+                        }
+                    }
+
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            handleDragX(offset.x)
+                        },
+                        onDragEnd = {
+                            val finalInt = lastTickedInt.coerceIn(minInt, maxInt)
+                            isDragging = false
+                            currentOnValueChange(finalInt.toFloat())
+                            currentOnFinished()
+                        },
+                        onDragCancel = {
+                            val finalInt = lastTickedInt.coerceIn(minInt, maxInt)
+                            isDragging = false
+                            currentOnValueChange(finalInt.toFloat())
+                            currentOnFinished()
+                        },
+                    ) { change, _ ->
+                        change.consume()
+                        handleDragX(change.position.x)
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val trackH = 12.dp.toPx()
+                val trackR = trackH / 2f
+                val trackLeft = 4.dp.toPx()
+                val trackRight = size.width - 4.dp.toPx()
+                val cy = size.height / 2f
+
+                val baseThumbR = 10.dp.toPx()
+                val thumbScale = thumbDragScale * (1f + tickBounceAnim.value)
+                val currentThumbR = baseThumbR * thumbScale
+
+                // Guaranteed minimum visible fill at minInt (30%) so track never looks empty
+                val minThumbX = maxOf(
+                    trackLeft + 26.dp.toPx(),
+                    trackLeft + (trackRight - trackLeft) * 0.13f,
+                )
+                val maxThumbX = trackRight - baseThumbR
+                val travel = (maxThumbX - minThumbX).coerceAtLeast(1f)
+
+                val visualFrac = thumbFractionAnim.value
+                val thumbX = (minThumbX + visualFrac * travel)
+                    .coerceIn(trackLeft + baseThumbR, trackRight - baseThumbR)
+
+                // 1. Unfilled neutral pill track
+                drawRoundRect(
+                    color = if (tokens.isDark) {
+                        tokens.outlineStrong.copy(alpha = 0.60f)
+                    } else {
+                        tokens.outlineStrong.copy(alpha = 0.72f)
+                    },
+                    topLeft = Offset(trackLeft, cy - trackR),
+                    size = Size(trackRight - trackLeft, trackH),
+                    cornerRadius = CornerRadius(trackR, trackR),
+                )
+
+                // 2. Filled portion in profile accent with subtle gradient — locked 1:1 to thumbX
+                val fillRight = (thumbX + trackR * 0.85f).coerceAtMost(trackRight)
+                val fillWidth = (fillRight - trackLeft).coerceAtLeast(trackH)
+                val fillStartShade = lerp(tokens.accent, Color.Black, if (tokens.isDark) 0.12f else 0.08f)
+                val fillBrush = Brush.horizontalGradient(
+                    colors = listOf(fillStartShade, tokens.accent, tokens.accentSecondary),
+                    startX = trackLeft,
+                    endX = fillRight,
+                )
+                drawRoundRect(
+                    brush = fillBrush,
+                    topLeft = Offset(trackLeft, cy - trackR),
+                    size = Size(fillWidth, trackH),
+                    cornerRadius = CornerRadius(trackR, trackR),
+                )
+
+                // 3. Quiet detent pips for interior profile anchor points (50%, 75%)
+                val pipRadius = 1.8.dp.toPx()
+                for (anchor in anchorPoints) {
+                    if (anchor in (minInt + 1) until maxInt) {
+                        val aFrac = (anchor - minInt) / span
+                        val ax = minThumbX + aFrac * travel
+                        if (abs(ax - thumbX) > currentThumbR + 3.dp.toPx()) {
+                            val isFilled = ax < thumbX
+                            drawCircle(
+                                color = if (isFilled) {
+                                    Color.White.copy(alpha = 0.45f)
+                                } else {
+                                    tokens.textMuted.copy(alpha = if (tokens.isDark) 0.55f else 0.45f)
+                                },
+                                radius = pipRadius,
+                                center = Offset(ax, cy),
+                            )
+                        }
+                    }
+                }
+
+                // 4. Soft ambient drop shadow beneath the thumb
+                val shadowOffsetY = if (isDragging) 2.5.dp.toPx() else 1.5.dp.toPx()
+                val shadowRadius = currentThumbR + if (isDragging) 6.dp.toPx() else 4.5.dp.toPx()
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.Black.copy(alpha = if (tokens.isDark) 0.42f else 0.22f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(thumbX, cy + shadowOffsetY),
+                        radius = shadowRadius,
+                    ),
+                    radius = shadowRadius,
+                    center = Offset(thumbX, cy + shadowOffsetY),
+                )
+
+                // 5. Solid white thumb with crisp profile-accent ring
+                drawCircle(
+                    color = Color.White,
+                    radius = currentThumbR,
+                    center = Offset(thumbX, cy),
+                )
+                val ringWidth = 2.6.dp.toPx()
+                drawCircle(
+                    color = tokens.accent,
+                    radius = (currentThumbR - ringWidth / 2f).coerceAtLeast(1f),
+                    center = Offset(thumbX, cy),
+                    style = Stroke(width = ringWidth),
+                )
+            }
+        }
+
+        // Quiet end labels under track ends
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = minLabel,
+                style = HoneyTypography.gaugeScale,
+                color = tokens.textMuted,
+                maxLines = 1,
             )
-            drawCircle(
-                color = Color.White,
-                radius = 12.dp.toPx(),
-                center = Offset(thumbX, cy)
-            )
-            drawCircle(
-                color = tokens.accent,
-                radius = 12.dp.toPx(),
-                center = Offset(thumbX, cy),
-                style = Stroke(width = 2.5.dp.toPx())
+            Text(
+                text = maxLabel,
+                style = HoneyTypography.gaugeScale,
+                color = tokens.textMuted,
+                maxLines = 1,
             )
         }
     }
@@ -1275,33 +1607,6 @@ private fun SectionLabel(text: String) {
         color = tokens.sectionHeader,
         modifier = Modifier.padding(start = HoneySpacing.xxs)
     )
-}
-
-@Composable
-private fun SettingValueRow(label: String, value: String) {
-    val tokens = LocalHoneyTokens.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = HoneyTypography.label,
-            color = tokens.textSecondary
-        )
-        Surface(
-            shape = HoneyShapes.pill,
-            color = tokens.accentContainer
-        ) {
-            Text(
-                text = value,
-                style = HoneyTypography.value,
-                color = tokens.onAccentContainer,
-                modifier = Modifier.padding(horizontal = HoneySpacing.sm, vertical = HoneySpacing.xxs)
-            )
-        }
-    }
 }
 
 @Composable
