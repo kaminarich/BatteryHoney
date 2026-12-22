@@ -513,7 +513,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
     LaunchedEffect(isServiceOn) {
         while (true) {
             daemonOnline = withContext(Dispatchers.IO) {
-                isServiceOn && RootUtils.isServiceRunning("batteryhoney-bin")
+                isServiceOn && RootUtils.isServiceRunning(1)
             }
             delay(2500L)
         }
@@ -531,18 +531,18 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                     prefs.edit().putBoolean("service_on", false).apply()
                     return@launch
                 }
-                RootUtils.writeConfig(context, "mode.txt", if (isIdleOn) "on" else "off")
-                RootUtils.writeConfig(context, "power.txt", standbyPowerValue.roundToInt().toString())
-                RootUtils.writeConfig(context, "powersave.txt", cpuPowerValue.roundToInt().toString())
+                RootUtils.writeConfig(context, RootUtils.C_MODE, if (isIdleOn) "on" else "off")
+                RootUtils.writeConfig(context, RootUtils.C_POWER, standbyPowerValue.roundToInt().toString())
+                RootUtils.writeConfig(context, RootUtils.C_PSAVE, cpuPowerValue.roundToInt().toString())
                 RootUtils.writeConfig(
                     context,
-                    "autocut.txt",
+                    RootUtils.C_CUT,
                     if (isAutoCutOn) autoCutValue.roundToInt().toString() else "0"
                 )
-                RootUtils.writeConfig(context, "bypass.txt", if (isBypassOn) "on" else "off")
+                RootUtils.writeConfig(context, RootUtils.C_BYP, if (isBypassOn) "on" else "off")
                 context.startForegroundService(intent)
                 delay(400L)
-                daemonOnline = RootUtils.isServiceRunning("batteryhoney-bin")
+                daemonOnline = RootUtils.isServiceRunning(1)
             } else {
                 context.stopService(intent)
                 RootUtils.stopAllDaemons()
@@ -609,7 +609,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isIdleOn = checked
                         prefs.edit().putBoolean("idle_on", checked).apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig(context, "mode.txt", if (checked) "on" else "off")
+                            RootUtils.writeConfig(context, RootUtils.C_MODE, if (checked) "on" else "off")
                         }
                     }
                 ) {
@@ -646,7 +646,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                                             .putFloat("standby_power_val", standbyPowerValue)
                                             .apply()
                                         scope.launch(Dispatchers.IO) {
-                                            RootUtils.writeConfig(context, "power.txt", pct.toString())
+                                            RootUtils.writeConfig(context, RootUtils.C_POWER, pct.toString())
                                         }
                                     }
                             ) {
@@ -688,7 +688,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                                 .putFloat("standby_power_val", standbyPowerValue)
                                 .apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig(context, "power.txt", pct.toString())
+                                RootUtils.writeConfig(context, RootUtils.C_POWER, pct.toString())
                             }
                         },
                         valueRange = 30f..100f,
@@ -709,7 +709,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             cpuPowerValue = pct.toFloat()
                             prefs.edit().putFloat("cpu_power_val", cpuPowerValue).apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig(context, "powersave.txt", pct.toString())
+                                RootUtils.writeConfig(context, RootUtils.C_PSAVE, pct.toString())
                             }
                         },
                         valueRange = 30f..100f,
@@ -736,7 +736,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isAutoCutOn = checked
                         if (checked && isBypassOn) {
                             isBypassOn = false
-                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "bypass.txt", "off") }
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, RootUtils.C_BYP, "off") }
                         }
                         prefs.edit()
                             .putBoolean("autocut_on", isAutoCutOn)
@@ -745,7 +745,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         scope.launch(Dispatchers.IO) {
                             RootUtils.writeConfig(
                                 context,
-                                "autocut.txt",
+                                RootUtils.C_CUT,
                                 if (checked) autoCutValue.roundToInt().toString() else "0"
                             )
                         }
@@ -761,7 +761,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             autoCutValue = v.toFloat()
                             prefs.edit().putFloat("autocut_val", autoCutValue).apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig(context, "autocut.txt", v.toString())
+                                RootUtils.writeConfig(context, RootUtils.C_CUT, v.toString())
                             }
                         },
                         valueRange = 10f..99f,
@@ -786,14 +786,14 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isBypassOn = checked
                         if (checked && isAutoCutOn) {
                             isAutoCutOn = false
-                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "autocut.txt", "0") }
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, RootUtils.C_CUT, "0") }
                         }
                         prefs.edit()
                             .putBoolean("bypass_on", isBypassOn)
                             .putBoolean("autocut_on", isAutoCutOn)
                             .apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig(context, "bypass.txt", if (checked) "on" else "off")
+                            RootUtils.writeConfig(context, RootUtils.C_BYP, if (checked) "on" else "off")
                         }
                     }
                 )
@@ -901,7 +901,7 @@ private fun HeroBannerCard(
             .clickable { onPickBanner() }
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            val bannerFile = File("${RootUtils.BANNER_PATH}/default.webp")
+            val bannerFile = File(RootUtils.bannerPath())
             val modelData: Any = if (bannerFile.exists()) {
                 bannerFile
             } else {

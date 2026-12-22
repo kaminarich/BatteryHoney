@@ -214,15 +214,15 @@ fun QSSettingsList(prefs: SharedPreferences) {
                     prefs.edit().putBoolean("service_on", false).apply()
                     return@launch
                 }
-                RootUtils.writeConfig(context, "mode.txt", if (idleOn) "on" else "off")
-                RootUtils.writeConfig(context, "power.txt", standbyPercent.roundToInt().toString())
-                RootUtils.writeConfig(context, "powersave.txt", cpuPower.roundToInt().toString())
+                RootUtils.writeConfig(context, RootUtils.C_MODE, if (idleOn) "on" else "off")
+                RootUtils.writeConfig(context, RootUtils.C_POWER, standbyPercent.roundToInt().toString())
+                RootUtils.writeConfig(context, RootUtils.C_PSAVE, cpuPower.roundToInt().toString())
                 RootUtils.writeConfig(
                     context,
-                    "autocut.txt",
+                    RootUtils.C_CUT,
                     if (autoCutOn) autoCutVal.roundToInt().toString() else "0"
                 )
-                RootUtils.writeConfig(context, "bypass.txt", if (bypassOn) "on" else "off")
+                RootUtils.writeConfig(context, RootUtils.C_BYP, if (bypassOn) "on" else "off")
                 context.startForegroundService(intent)
             } else {
                 context.stopService(intent)
@@ -251,7 +251,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                 idleOn = checked
                 prefs.edit().putBoolean("idle_on", checked).apply()
                 scope.launch(Dispatchers.IO) {
-                    RootUtils.writeConfig(context, "mode.txt", if (checked) "on" else "off")
+                    RootUtils.writeConfig(context, RootUtils.C_MODE, if (checked) "on" else "off")
                 }
             }
         )
@@ -270,7 +270,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                         standbyPercent = v.toFloat()
                         prefs.edit().putFloat("standby_power_val", standbyPercent).apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig(context, "power.txt", v.toString())
+                            RootUtils.writeConfig(context, RootUtils.C_POWER, v.toString())
                         }
                     },
                     valueRange = 30f..100f,
@@ -294,7 +294,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                         cpuPower = v.toFloat()
                         prefs.edit().putFloat("cpu_power_val", cpuPower).apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig(context, "powersave.txt", v.toString())
+                            RootUtils.writeConfig(context, RootUtils.C_PSAVE, v.toString())
                         }
                     },
                     valueRange = 30f..100f,
@@ -318,7 +318,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                 autoCutOn = checked
                 if (checked && bypassOn) {
                     bypassOn = false
-                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "bypass.txt", "off") }
+                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, RootUtils.C_BYP, "off") }
                 }
                 prefs.edit()
                     .putBoolean("autocut_on", autoCutOn)
@@ -327,7 +327,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                 scope.launch(Dispatchers.IO) {
                     RootUtils.writeConfig(
                         context,
-                        "autocut.txt",
+                        RootUtils.C_CUT,
                         if (checked) autoCutVal.roundToInt().toString() else "0"
                     )
                 }
@@ -344,7 +344,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
                         autoCutVal = v.toFloat()
                         prefs.edit().putFloat("autocut_val", autoCutVal).apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig(context, "autocut.txt", v.toString())
+                            RootUtils.writeConfig(context, RootUtils.C_CUT, v.toString())
                         }
                     },
                     valueRange = 10f..99f,
@@ -367,14 +367,14 @@ fun QSSettingsList(prefs: SharedPreferences) {
                 bypassOn = checked
                 if (checked && autoCutOn) {
                     autoCutOn = false
-                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "autocut.txt", "0") }
+                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, RootUtils.C_CUT, "0") }
                 }
                 prefs.edit()
                     .putBoolean("bypass_on", bypassOn)
                     .putBoolean("autocut_on", autoCutOn)
                     .apply()
                 scope.launch(Dispatchers.IO) {
-                    RootUtils.writeConfig(context, "bypass.txt", if (checked) "on" else "off")
+                    RootUtils.writeConfig(context, RootUtils.C_BYP, if (checked) "on" else "off")
                 }
             }
         )

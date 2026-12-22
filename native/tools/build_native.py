@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """
 Builds hardened native Rust artifacts for Battery Honey:
-  1. Compiles `bh-core` (no_std) to LLVM 20 bitcode (`rustc +1.89.0 --emit=llvm-bc`).
-  2. Transforms bitcode with pinned Amice v0.1.6-beta.2 LLVM-20 plugin (CFF, BCF, MBA,
-     Indirect Branches w/ encrypted shuffled tables, Indirect Calls, BB Split).
-  3. Compiles obfuscated bitcode to PIC ELF object (`llc-20`) -> `libbh_core_obf.a`.
-  4. Compiles the 3 daemons (`batteryhoney-bin`, `autocut-bin`, `bypass-bin`) and
-     `libbhguard.so` linking `libbh_core_obf.a`, scrubbing build paths & symbols.
-  5. Strips `.comment` and build-id notes, seals executable PT_LOAD (PF_X) SHA-256
-     into `BH_SEAL_SLOT`, and encrypts ARM64 daemon payloads into `assets/bin/*`.
+  1. Compiles `bh-core` (no_std) to LLVM 20 bitcode (`rustc +1.89.0 --emit=llvm-bc`),
+     runs heavy Amice v0.1.6-beta.2 LLVM-20 passes (CFF, BCF 75%, MBA, Indirect Branch
+     w/ encrypted shuffled tables, Indirect Call, BB Split), and emits `libbh_core_obf.a`.
+  2. Compiles the 3 daemons (`batteryhoney-bin`, `autocut-bin`, `bypass-bin`) and
+     `libbhguard.so` with:
+       - `RUSTC_BOOTSTRAP=1 -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort`
+       - `-Z location-detail=none -C force-unwind-tables=no` (zero /rustc/ strings, zero .eh_frame)
+       - `RUSTC_WRAPPER=amice_rustc_wrapper.py` (Amice BCF+MBA+IndirectBranch on outer `bh-link`
+         daemon logic too!)
+       - Un-obfuscated `bh-hash` (opt-level=3) so bulk SHA-256 stays fast (~17 ms startup)
+  3. Strips `.comment`, `.note.*`, `.eh_frame`, `.eh_frame_hdr`, seals `PF_X` `.text` SHA-256
+     into `BH_SEAL_SLOT`, and encrypts ARM64 daemon payloads into opaque `assets/bin/b{1,2,3}`
+     bound to BOTH the pinned release cert AND the allowed region binding digest `ALLOWED_R_MIX`.
 """
 
 import argparse
@@ -29,14 +34,15 @@ AMICE_SHA256 = "23865a10c364a225739691284484f04c4ad5ab5d0e0a6ecdd1d13568a08ac930
 
 RUST_TOOLCHAIN = os.environ.get("BH_RUST_TOOLCHAIN", "1.89.0")
 PINNED_CERT_SHA256 = bytes.fromhex("054042c4c08331dcc69b623b47308a2e23846597448e0e1a9c7aac9211d68a65")
+ALLOWED_R_MIX = bytes.fromhex("67a78395326190a72f2d0ab44dd5824a4968cc0ec416030f52aa9796fd6907c5")
 ASSET_PEPPER = bytes.fromhex("95d697b147679114ece99db2dd6ea69cf6bfbb9a7df598ca9852d896a9399f2d")
 SEAL_MASK = bytes.fromhex("eac6a568a6a99db3dde79f3d4dc9bc4ecb6f923a918f73ee8a485d5a96223dce")
 SEAL_MARKER = bytes([0xB7, 0x4E, 0x91, 0x2C, 0x63, 0xA8, 0x55, 0xDF])
 
 DAEMONS = [
-    ("batteryhoney-bin", 1),
-    ("autocut-bin", 2),
-    ("bypass-bin", 3),
+    ("batteryhoney-bin", "b1", 1),
+    ("autocut-bin", "b2", 2),
+    ("bypass-bin", "b3", 3),
 ]
 
 
@@ -109,7 +115,7 @@ def build_remap_flags(repo_root: Path) -> list[str]:
         "--remap-path-prefix=batteryhoney-bin/src/main.rs=a",
         "--remap-path-prefix=autocut-bin/src/main.rs=b",
         "--remap-path-prefix=bypass-bin/src/main.rs=c",
-        "--remap-path-prefix=bh-link/src/lib.rs=d",
+        "--remap-path-prefix=bh-link/src=d",
         "--remap-path-prefix=bh-guard/src/lib.rs=e",
         "--remap-path-prefix=bh-core/src=f",
         "--remap-path-prefix=bh-hash/src/lib.rs=h",
@@ -117,7 +123,6 @@ def build_remap_flags(repo_root: Path) -> list[str]:
     cargo_home = os.environ.get("CARGO_HOME")
     if cargo_home:
         flags.append(f"--remap-path-prefix={cargo_home}=/c")
-    # Also remap rustc sysroot source prefix
     try:
         sysroot = subprocess.check_output(
             ["rustc", f"+{RUST_TOOLCHAIN}", "--print", "sysroot"], text=True
@@ -145,19 +150,23 @@ def seal_elf_text(elf_path: Path) -> str:
     hashed = False
     for idx in range(e_phnum):
         off = e_phoff + idx * e_phentsize
-        p_type, p_flags, p_offset, _vaddr, _paddr, p_filesz = struct.unpack_from("<IIQQQQ", data, off)
+        p_type, p_flags = struct.unpack_from("<II", data, off)
+        p_offset, _, _, p_filesz = struct.unpack_from("<QQQQ", data, off + 8)
         if p_type == 1 and (p_flags & 1) != 0 and p_filesz > 0:
-            h.update(data[p_offset : p_offset + p_filesz])
+            h.update(data[p_offset:p_offset + p_filesz])
             hashed = True
     if not hashed:
-        raise RuntimeError(f"No executable PT_LOAD segment found in {elf_path}")
-
+        raise RuntimeError(f"No executable PT_LOAD segment in {elf_path}")
     digest = h.digest()
-    masked = bytes(a ^ b for a, b in zip(digest, SEAL_MASK))
+
     pos = data.find(SEAL_MARKER)
-    if pos < 0 or pos + 40 > len(data):
+    if pos == -1:
         raise RuntimeError(f"BH_SEAL_SLOT marker not found in {elf_path}")
-    data[pos + 8 : pos + 40] = masked
+    if data.find(SEAL_MARKER, pos + 1) != -1:
+        raise RuntimeError(f"Duplicate BH_SEAL_SLOT marker in {elf_path}")
+
+    masked = bytes(digest[i] ^ SEAL_MASK[i] for i in range(32))
+    data[pos + 8:pos + 40] = masked
     elf_path.write_bytes(data)
     return digest.hex()
 
@@ -166,7 +175,11 @@ def encrypt_asset(plain: bytes, bin_id: int) -> bytes:
     header = bytes([0x48, 0xB3, 0x19, 0xE2])
     nonce = os.urandom(16)
     pt_len = struct.pack("<I", len(plain))
-    enc_key = hmac.new(ASSET_PEPPER, PINNED_CERT_SHA256 + bytes([bin_id]) + nonce, hashlib.sha256).digest()
+    enc_key = hmac.new(
+        ASSET_PEPPER,
+        PINNED_CERT_SHA256 + ALLOWED_R_MIX + bytes([bin_id]) + nonce,
+        hashlib.sha256,
+    ).digest()
 
     ct = bytearray(len(plain))
     offset = 0
@@ -191,13 +204,15 @@ def main():
     ap.add_argument("--jnilibs-out", type=Path, default=None)
     ap.add_argument("--sealed-out", type=Path, default=None)
     ap.add_argument("--test-harness", action="store_true")
-    ap.add_argument("--no-amice", action="store_true", help="Baseline build without Amice LLVM passes (for A/B size/perf benchmarking)")
+    ap.add_argument("--no-amice", action="store_true", help="Baseline build without Amice LLVM passes")
     args = ap.parse_args()
 
     script_dir = Path(__file__).resolve().parent
     native_dir = script_dir.parent
     repo_root = native_dir.parent
     core_dir = native_dir / "bh-core"
+    wrapper_script = script_dir / "amice_rustc_wrapper.py"
+    wrapper_script.chmod(0o755)
 
     is_android = "android" in args.target
     ndk_clang = find_ndk_clang() if is_android else None
@@ -213,9 +228,16 @@ def main():
     # Step 1: Compile bh-core -> LLVM 20 bitcode
     core_env = os.environ.copy()
     core_env["CARGO_INCREMENTAL"] = "0"
+    core_env["RUSTC_BOOTSTRAP"] = "1"
     if ndk_clang:
         core_env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = ndk_clang
-    core_env["RUSTFLAGS"] = " ".join(remap_flags + ["-C", "debuginfo=0", "-C", "relocation-model=pic", "-D", "warnings"])
+    core_env["RUSTFLAGS"] = " ".join(remap_flags + [
+        "-C", "debuginfo=0",
+        "-C", "force-unwind-tables=no",
+        "-C", "relocation-model=pic",
+        "-Z", "location-detail=none",
+        "-D", "warnings",
+    ])
 
     core_target_dir = work_dir / "core-cargo"
     core_cmd = [
@@ -235,7 +257,7 @@ def main():
         raise RuntimeError("bh_core LLVM bitcode (.bc) not produced")
     bc_in = bc_files[0]
 
-    # Step 2: Run Amice LLVM-20 obfuscation passes via opt-20
+    # Step 2: Run heavy Amice LLVM-20 passes on bh-core
     bc_out = work_dir / "bh_core_obf.bc"
     if amice_so is not None:
         opt_env = os.environ.copy()
@@ -268,30 +290,43 @@ def main():
         "llc-20",
         f"-mtriple={triple}",
         "-relocation-model=pic",
+        "-function-sections",
+        "-data-sections",
         "-filetype=obj",
         "-O2",
         str(bc_out),
         "-o", str(obj_out),
     ])
-    # Strip any residual debug sections and weaken/localize panic handler if present
-    run(["llvm-objcopy-20", "--strip-debug", str(obj_out)])
+    run([
+        "llvm-objcopy-20",
+        "--strip-debug",
+        "--remove-section=.eh_frame",
+        "--remove-section=.eh_frame_hdr",
+        str(obj_out),
+    ])
     lib_out = work_dir / "libbh_core_obf.a"
     lib_out.unlink(missing_ok=True)
     run(["llvm-ar-20", "rcs", str(lib_out), str(obj_out)])
 
-    # Step 4: Build daemons (+ libbhguard.so for Android) linking libbh_core_obf.a
+    # Step 4: Build daemons (+ libbhguard.so for Android) with build-std panic_immediate_abort
+    # and Amice RUSTC_WRAPPER on outer bh-link daemon logic!
     ws_target_dir = work_dir / "ws-cargo"
     ws_env = os.environ.copy()
     ws_env["CARGO_INCREMENTAL"] = "0"
+    ws_env["RUSTC_BOOTSTRAP"] = "1"
     ws_env["BH_CORE_LIB_DIR"] = str(work_dir)
+    if amice_so is not None:
+        ws_env["RUSTC_WRAPPER"] = str(wrapper_script)
+        ws_env["BH_WRAPPER_AMICE_SO"] = str(amice_so)
     if ndk_clang:
         ws_env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = ndk_clang
     ws_flags = remap_flags + [
         "-C", "debuginfo=0",
+        "-C", "force-unwind-tables=no",
+        "-Z", "location-detail=none",
         "-C", "link-arg=-Wl,--build-id=none",
         "-C", "link-arg=-Wl,--gc-sections",
         "-C", "link-arg=-s",
-        "-D", "warnings",
     ]
     ws_env["RUSTFLAGS"] = " ".join(ws_flags)
 
@@ -300,6 +335,8 @@ def main():
         "--release",
         "--target", args.target,
         "--target-dir", str(ws_target_dir),
+        "-Z", "build-std=std,panic_abort",
+        "-Z", "build-std-features=panic_immediate_abort",
         "-p", "batteryhoney-bin",
         "-p", "autocut-bin",
         "-p", "bypass-bin",
@@ -316,61 +353,69 @@ def main():
     if is_android:
         guard_env = ws_env.copy()
         exports_map = native_dir / "bh-guard" / "exports.map"
-        guard_env["RUSTFLAGS"] = " ".join(ws_flags + [f"-C", f"link-arg=-Wl,--version-script={exports_map}"])
+        guard_env["RUSTFLAGS"] = " ".join(ws_flags + ["-C", f"link-arg=-Wl,--version-script={exports_map}"])
         run([
             "cargo", f"+{RUST_TOOLCHAIN}", "build",
             "--release",
             "--target", args.target,
             "--target-dir", str(ws_target_dir),
+            "-Z", "build-std=std,panic_abort",
+            "-Z", "build-std-features=panic_immediate_abort",
             "-p", "bh-guard",
         ], cwd=native_dir, env=guard_env)
         guard_so_src = ws_target_dir / args.target / "release" / "libbhguard.so"
 
-    # Step 5: Strip .comment/.note sections, seal PF_X .text SHA-256, and package
+    # Step 5: Strip .comment/.note/.eh_frame sections, seal PF_X .text SHA-256, and package
     rel_dir = ws_target_dir / args.target / "release"
     sealed_dir = args.sealed_out or (work_dir / "sealed")
     sealed_dir.mkdir(parents=True, exist_ok=True)
 
     assets_bin_dir = (args.assets_out / "bin") if args.assets_out else None
     if assets_bin_dir:
+        if assets_bin_dir.exists():
+            shutil.rmtree(assets_bin_dir)
         assets_bin_dir.mkdir(parents=True, exist_ok=True)
 
-    for name, bin_id in DAEMONS:
-        src = rel_dir / name
-        dst_sealed = sealed_dir / name
-        shutil.copy2(src, dst_sealed)
+    for bin_name, asset_name, bin_id in DAEMONS:
+        src = rel_dir / bin_name
+        dst = sealed_dir / bin_name
+        shutil.copy2(src, dst)
         run([
             "llvm-strip-20",
             "--strip-all",
             "--remove-section=.comment",
             "--remove-section=.note.gnu.build-id",
             "--remove-section=.note.ABI-tag",
-            str(dst_sealed),
+            "--remove-section=.eh_frame",
+            "--remove-section=.eh_frame_hdr",
+            str(dst),
         ])
-        text_hash = seal_elf_text(dst_sealed)
-        dst_sealed.chmod(0o755)
-        print(f"Sealed {name} ({dst_sealed.stat().st_size} B) PF_X sha256={text_hash[:16]}...", flush=True)
+        digest_hex = seal_elf_text(dst)
+        dst.chmod(0o755)
+        print(f"Sealed {bin_name} ({dst.stat().st_size} B) PF_X sha256={digest_hex[:16]}...", flush=True)
 
         if assets_bin_dir:
-            enc = encrypt_asset(dst_sealed.read_bytes(), bin_id)
-            out_asset = assets_bin_dir / name
+            enc = encrypt_asset(dst.read_bytes(), bin_id)
+            out_asset = assets_bin_dir / asset_name
             out_asset.write_bytes(enc)
             print(f"Packed encrypted asset {out_asset} ({len(enc)} B)", flush=True)
 
-    if guard_so_src and args.jnilibs_out:
+    if is_android and guard_so_src and args.jnilibs_out:
         abi_dir = args.jnilibs_out / "arm64-v8a"
         abi_dir.mkdir(parents=True, exist_ok=True)
-        dst_so = abi_dir / "libbhguard.so"
-        shutil.copy2(guard_so_src, dst_so)
+        so_dst = abi_dir / "libbhguard.so"
+        shutil.copy2(guard_so_src, so_dst)
         run([
             "llvm-strip-20",
             "--strip-unneeded",
             "--remove-section=.comment",
             "--remove-section=.note.gnu.build-id",
             "--remove-section=.note.ABI-tag",
-            str(dst_so),
+            "--remove-section=.eh_frame",
+            "--remove-section=.eh_frame_hdr",
+            str(so_dst),
         ])
-        print(f"Staged {dst_so} ({dst_so.stat().st_size} B)", flush=True)
+        print(f"Staged {so_dst} ({so_dst.stat().st_size} B)", flush=True)
 
     print("NATIVE_HARDENED_BUILD_OK", flush=True)
 

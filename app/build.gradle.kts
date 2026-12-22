@@ -122,7 +122,7 @@ val buildRustBinaries by tasks.registering {
             "**/build.rs",
             "**/exports.map",
             "**/src/**/*.rs",
-            "tools/build_native.py"
+            "tools/*.py"
         )
     })
     outputs.dir(generatedRustAssetsDir)

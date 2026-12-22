@@ -1,6 +1,10 @@
 {
-  global:
-    Java_battery_honey_a_a_*;
-  local:
-    *;
+    global:
+        Java_battery_honey_a_a_a;
+        Java_battery_honey_a_a_b;
+        Java_battery_honey_a_a_c;
+        Java_battery_honey_a_a_d;
+        Java_battery_honey_a_a_e;
+    local:
+        *;
 };

@@ -45,6 +45,11 @@ pub fn choose_limit_core(
     let denom = enc64!(100, 0x29F4_61C8, 0x25);
     let lo_pct = enc32!(30, 0x55E0_19B3, 0x37);
 
+    // Independent entangled region guard (defeats single-branch startup patching)
+    if crate::region::is_region_locked(None) {
+        return (hw_max, hw_max);
+    }
+
     // Opaque state machine with decoy transition
     let mut state = opaque_u64(1);
     let mut target = hw_max;
@@ -217,7 +222,7 @@ pub fn decide_cpu_mode_core(
 pub fn decide_autocut_core(target: u32, capacity: u32, currently_cut: bool) -> u64 {
     let fast_ms = enc64!(3000, 0x41F2_8C10, 0x2B);
     let slow_ms = enc64!(10000, 0x9E05_11A4, 0x3D);
-    if target == 0 {
+    if target == 0 || crate::region::is_region_locked(None) {
         let act = if currently_cut { 2u64 } else { 0u64 };
         return act | (slow_ms << 8);
     }

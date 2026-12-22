@@ -122,6 +122,7 @@ unsafe fn sc4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
 mod nr {
     pub const FCHMODAT: u64 = 53;
     pub const OPENAT: u64 = 56;
+    pub const UNLINKAT: u64 = 35;
     pub const CLOSE: u64 = 57;
     pub const GETDENTS64: u64 = 61;
     pub const LSEEK: u64 = 62;
@@ -142,6 +143,7 @@ mod nr {
     pub const GETDENTS64: u64 = 217;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const OPENAT: u64 = 257;
+    pub const UNLINKAT: u64 = 263;
     pub const READLINKAT: u64 = 267;
     pub const FCHMODAT: u64 = 268;
 }
@@ -282,6 +284,29 @@ pub fn clock_secs() -> u64 {
 pub fn geteuid_raw() -> u32 {
     let num = enc64!(nr::GETEUID, 0x1E65_B49C, 0xA3);
     unsafe { sc0(num) as u32 }
+}
+
+#[inline(never)]
+pub fn unlink_raw(path_nul: &[u8]) -> isize {
+    let num = enc64!(nr::UNLINKAT, 0x4C81_73D2, 0xB5);
+    unsafe { sc3(num, AT_FDCWD as u64, path_nul.as_ptr() as u64, 0) }
+}
+
+/// Immediately unlinks this process's own executable from disk after self-seal verification
+/// so no plaintext ELF remains readable in /data/local/tmp while the daemon runs.
+#[inline(never)]
+pub fn unlink_self_exe() -> i32 {
+    let p_exe = crate::zbytes!(b"/proc/self/exe\0");
+    let mut path = [0u8; 256];
+    let n = readlink_path(p_exe.as_bytes(), &mut path[..255]);
+    let mut rc = -1i32;
+    if n > 0 && (n as usize) < 255 {
+        path[n as usize] = 0;
+        rc = unlink_raw(&path[..n as usize + 1]) as i32;
+    }
+    use zeroize::Zeroize;
+    path.zeroize();
+    rc
 }
 
 /// Reads an entire small file (up to `buf.len()`) via raw openat/read/close.

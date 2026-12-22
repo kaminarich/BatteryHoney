@@ -681,16 +681,22 @@ pub fn find_self_apk_path(out_nul: &mut [u8; 256]) -> usize {
 }
 
 /// Derives 32-byte master session key from app pepper, verified APK cert hash,
-/// verified DEX hash, and per-install 32-byte secret `K_install`.
+/// verified DEX hash, per-install secret `K_install`, and region binding digest `R_mix`.
 #[inline(never)]
-pub fn derive_master_key(cert_sha: &[u8; 32], dex_sha: &[u8; 32], k_install: &[u8; 32]) -> ZBuf<32> {
+pub fn derive_master_key(
+    cert_sha: &[u8; 32],
+    dex_sha: &[u8; 32],
+    k_install: &[u8; 32],
+    r_mix: &[u8; 32],
+) -> ZBuf<32> {
     let pep = app_pepper();
     let mut mac = HmacSha256::new(pep.as_bytes());
-    let dom = crate::zbytes!(b"bh:m:v1");
+    let dom = crate::zbytes!(b"bh:m:v2");
     mac.update(dom.as_bytes());
     mac.update(cert_sha);
     mac.update(dex_sha);
     mac.update(k_install);
+    mac.update(r_mix);
     ZBuf::new(mac.finalize())
 }
 
@@ -760,13 +766,14 @@ pub fn verify_config_tag(cfg_key: &[u8; 32], name: &[u8], value: &[u8], tag: &[u
 ///   [20..24]      u32 LE plaintext length
 ///   [24..24+len]  SHA-256-CTR ciphertext
 ///   [24+len..56+len] 32-byte HMAC-SHA256 tag over [0..24+len]
-/// Key = HMAC-SHA256(asset_pepper, cert_sha256 || bin_id || nonce).
-/// Returns decrypted length on success, or 0 on auth/format failure.
+/// Key = HMAC-SHA256(asset_pepper, cert_sha256 || r_mix || bin_id || nonce).
+/// Returns decrypted length on success, or 0 on auth/format/region failure.
 #[inline(never)]
 pub fn decrypt_asset(
     blob: &[u8],
     bin_id: u8,
     cert_sha: &[u8; 32],
+    r_mix: &[u8; 32],
     out: &mut [u8],
 ) -> usize {
     if blob.len() < 56 {
@@ -784,6 +791,7 @@ pub fn decrypt_asset(
     let apep = asset_pepper();
     let mut kmac = HmacSha256::new(apep.as_bytes());
     kmac.update(cert_sha);
+    kmac.update(r_mix);
     kmac.update(&[bin_id]);
     kmac.update(nonce);
     let mut key = kmac.finalize();

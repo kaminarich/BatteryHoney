@@ -16,6 +16,10 @@ use zeroize::Zeroize;
 
 pub use obfstr;
 
+pub mod d_byp;
+pub mod d_cpu;
+pub mod d_cut;
+
 #[cfg(target_os = "android")]
 pub type NfdsT = u32;
 #[cfg(not(target_os = "android"))]
@@ -118,6 +122,7 @@ extern "C" {
     fn bh_op_19(kind: u32) -> u64;
     fn bh_op_20(path_nul: *const u8, path_len: usize, mode: u32) -> i32;
     fn bh_op_21() -> u32;
+    fn bh_op_22() -> i32;
 }
 
 /// Decrypted string that volatile-zeroizes its backing allocation on Drop.
@@ -410,10 +415,44 @@ pub fn startup_gate(bin_id: u8) -> Result<[u8; 32], i32> {
     token.zeroize();
 
     if rc == 0 {
+        #[cfg(all(target_os = "android", not(feature = "test_harness")))]
+        {
+            // Immediately unlink ephemeral binary from /data/local/tmp/BatteryHoney/bin/
+            // so zero plaintext ELF stays on disk while the daemon runs.
+            let _ = unsafe { bh_op_22() };
+            write_pid(bin_id);
+        }
         Ok(cfg_key)
     } else {
         cfg_key.zeroize();
         Err(rc)
+    }
+}
+
+#[cfg(all(target_os = "android", not(feature = "test_harness")))]
+#[inline(never)]
+fn pid_file_path(bin_id: u8) -> PathBuf {
+    let dir = zs!("/data/local/tmp/BatteryHoney/logs");
+    let mut name = String::from(".p");
+    name.push_str(&bin_id.to_string());
+    PathBuf::from(dir.as_str()).join(name)
+}
+
+#[cfg(all(target_os = "android", not(feature = "test_harness")))]
+#[inline(never)]
+fn write_pid(bin_id: u8) {
+    let p = pid_file_path(bin_id);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&p, std::process::id().to_string());
+}
+
+#[inline(never)]
+pub fn clear_pid(_bin_id: u8) {
+    #[cfg(all(target_os = "android", not(feature = "test_harness")))]
+    {
+        let _ = fs::remove_file(pid_file_path(_bin_id));
     }
 }
 

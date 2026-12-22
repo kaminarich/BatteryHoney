@@ -38,7 +38,8 @@ pub extern "C" fn bh_op_01(
     if !shield::check_anti_debug() {
         return shield::STATUS_DEBUG_DETECTED;
     }
-    if region::is_region_locked(None) {
+    let (locked, r_mix) = region::region_binding(None);
+    if locked {
         return shield::STATUS_REGION_LOCKED;
     }
     if apk_path_nul.is_null() || apk_path_len == 0 || k_install_ptr.is_null() || token_ptr.is_null() || out_cfg_key.is_null() {
@@ -58,7 +59,8 @@ pub extern "C" fn bh_op_01(
         core::ptr::copy_nonoverlapping(k_install_ptr, k_inst.as_mut_ptr(), 32);
         core::ptr::copy_nonoverlapping(token_ptr, tok.as_mut_ptr(), 32);
     }
-    let master = shield::derive_master_key(&cert_sha, &dex_sha, &k_inst);
+    let r_arr: &[u8; 32] = r_mix.as_bytes().try_into().unwrap_or(&[0u8; 32]);
+    let master = shield::derive_master_key(&cert_sha, &dex_sha, &k_inst, r_arr);
     let m_arr: &[u8; 32] = master.as_bytes().try_into().unwrap_or(&[0u8; 32]);
     let ok = shield::verify_launch_token(m_arr, bin_id, ts_secs, &tok);
     if !ok {
@@ -151,8 +153,11 @@ pub extern "C" fn bh_op_03(
 }
 
 /// Computes launch token (32 bytes) + current unix timestamp for app->daemon spawn.
+/// Entangles live region_binding R_mix into master key derivation.
 #[no_mangle]
 pub extern "C" fn bh_op_04(
+    extra_tz: *const u8,
+    extra_tz_len: usize,
     cert_sha_ptr: *const u8,
     dex_sha_ptr: *const u8,
     k_install_ptr: *const u8,
@@ -163,6 +168,15 @@ pub extern "C" fn bh_op_04(
     if cert_sha_ptr.is_null() || dex_sha_ptr.is_null() || k_install_ptr.is_null() || out_ts.is_null() || out_token.is_null() {
         return shield::STATUS_AUTH_FAILED;
     }
+    let tz_opt = if !extra_tz.is_null() && extra_tz_len > 0 {
+        Some(unsafe { core::slice::from_raw_parts(extra_tz, extra_tz_len) })
+    } else {
+        None
+    };
+    let (locked, r_mix) = region::region_binding(tz_opt);
+    if locked {
+        return shield::STATUS_REGION_LOCKED;
+    }
     let mut c = [0u8; 32];
     let mut d = [0u8; 32];
     let mut k = [0u8; 32];
@@ -171,7 +185,8 @@ pub extern "C" fn bh_op_04(
         core::ptr::copy_nonoverlapping(dex_sha_ptr, d.as_mut_ptr(), 32);
         core::ptr::copy_nonoverlapping(k_install_ptr, k.as_mut_ptr(), 32);
     }
-    let master = shield::derive_master_key(&c, &d, &k);
+    let r_arr: &[u8; 32] = r_mix.as_bytes().try_into().unwrap_or(&[0u8; 32]);
+    let master = shield::derive_master_key(&c, &d, &k, r_arr);
     let m_arr: &[u8; 32] = master.as_bytes().try_into().unwrap_or(&[0u8; 32]);
     let ts = sys::clock_secs();
     let mut tok = shield::compute_launch_token(m_arr, bin_id, ts);
@@ -187,8 +202,11 @@ pub extern "C" fn bh_op_04(
 }
 
 /// Signs a config file (filename + value) -> 16-byte HMAC tag.
+/// Entangles live region_binding R_mix into master key derivation.
 #[no_mangle]
 pub extern "C" fn bh_op_05(
+    extra_tz: *const u8,
+    extra_tz_len: usize,
     cert_sha_ptr: *const u8,
     dex_sha_ptr: *const u8,
     k_install_ptr: *const u8,
@@ -201,6 +219,15 @@ pub extern "C" fn bh_op_05(
     if cert_sha_ptr.is_null() || dex_sha_ptr.is_null() || k_install_ptr.is_null() || name_ptr.is_null() || val_ptr.is_null() || out_tag16.is_null() {
         return shield::STATUS_AUTH_FAILED;
     }
+    let tz_opt = if !extra_tz.is_null() && extra_tz_len > 0 {
+        Some(unsafe { core::slice::from_raw_parts(extra_tz, extra_tz_len) })
+    } else {
+        None
+    };
+    let (locked, r_mix) = region::region_binding(tz_opt);
+    if locked {
+        return shield::STATUS_REGION_LOCKED;
+    }
     let mut c = [0u8; 32];
     let mut d = [0u8; 32];
     let mut k = [0u8; 32];
@@ -209,7 +236,8 @@ pub extern "C" fn bh_op_05(
         core::ptr::copy_nonoverlapping(dex_sha_ptr, d.as_mut_ptr(), 32);
         core::ptr::copy_nonoverlapping(k_install_ptr, k.as_mut_ptr(), 32);
     }
-    let master = shield::derive_master_key(&c, &d, &k);
+    let r_arr: &[u8; 32] = r_mix.as_bytes().try_into().unwrap_or(&[0u8; 32]);
+    let master = shield::derive_master_key(&c, &d, &k, r_arr);
     let m_arr: &[u8; 32] = master.as_bytes().try_into().unwrap_or(&[0u8; 32]);
     let cfg_k = shield::derive_cfg_key(m_arr, &k);
     let ck_arr: &[u8; 32] = cfg_k.as_bytes().try_into().unwrap_or(&[0u8; 32]);
@@ -253,9 +281,12 @@ pub extern "C" fn bh_op_06(
     if ok { 1 } else { 0 }
 }
 
-/// Decrypts & authenticates a non-UPX encrypted asset blob into `out_ptr`. Returns decrypted len or 0.
+/// Decrypts & authenticates a non-UPX encrypted asset blob into `out_ptr`.
+/// Entangles live region_binding R_mix into asset key derivation.
 #[no_mangle]
 pub extern "C" fn bh_op_07(
+    extra_tz: *const u8,
+    extra_tz_len: usize,
     blob_ptr: *const u8,
     blob_len: usize,
     bin_id: u8,
@@ -266,11 +297,21 @@ pub extern "C" fn bh_op_07(
     if blob_ptr.is_null() || cert_sha_ptr.is_null() || out_ptr.is_null() {
         return 0;
     }
+    let tz_opt = if !extra_tz.is_null() && extra_tz_len > 0 {
+        Some(unsafe { core::slice::from_raw_parts(extra_tz, extra_tz_len) })
+    } else {
+        None
+    };
+    let (locked, r_mix) = region::region_binding(tz_opt);
+    if locked {
+        return 0;
+    }
     let blob = unsafe { core::slice::from_raw_parts(blob_ptr, blob_len) };
     let mut cert = [0u8; 32];
     unsafe { core::ptr::copy_nonoverlapping(cert_sha_ptr, cert.as_mut_ptr(), 32) };
     let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, out_cap) };
-    let n = shield::decrypt_asset(blob, bin_id, &cert, out);
+    let r_arr: &[u8; 32] = r_mix.as_bytes().try_into().unwrap_or(&[0u8; 32]);
+    let n = shield::decrypt_asset(blob, bin_id, &cert, r_arr, out);
     cert.zeroize();
     n
 }
@@ -394,4 +435,9 @@ pub extern "C" fn bh_op_20(path_nul: *const u8, path_len: usize, mode: u32) -> i
 #[no_mangle]
 pub extern "C" fn bh_op_21() -> u32 {
     sys::geteuid_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn bh_op_22() -> i32 {
+    sys::unlink_self_exe()
 }

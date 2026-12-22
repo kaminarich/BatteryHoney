@@ -31,10 +31,11 @@ jobs:
           fi
           opt-20 --version | head -n 2
 
-      - name: Set up Rust 1.89.0 toolchain (LLVM 20, aarch64-linux-android)
+      - name: Set up Rust 1.89.0 toolchain (LLVM 20, aarch64-linux-android, rust-src)
         uses: dtolnay/rust-toolchain@1.89.0
         with:
           targets: aarch64-linux-android
+          components: rust-src
 
       - name: Cache Amice LLVM-20 obfuscator plugin (pinned SHA-256)
         uses: actions/cache@v4
