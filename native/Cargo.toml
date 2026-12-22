@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "batteryhoney-bin",
+    "autocut-bin",
+    "bypass-bin",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

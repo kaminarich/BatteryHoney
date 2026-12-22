@@ -1,0 +1,3 @@
+-keep class battery.honey.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

@@ -1,0 +1,4 @@
+[package]
+name = "bypass-bin"
+version = "8.1.0"
+edition = "2021"
