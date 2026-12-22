@@ -1,14 +1,28 @@
 [workspace]
 resolver = "2"
 members = [
+    "bh-hash",
+    "bh-link",
+    "bh-guard",
     "batteryhoney-bin",
     "autocut-bin",
     "bypass-bin",
+]
+exclude = [
+    "bh-core",
 ]
 
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
-strip = true
+strip = "symbols"
 panic = "abort"
+debug = false
+incremental = false
+
+[profile.release.package.bh-hash]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

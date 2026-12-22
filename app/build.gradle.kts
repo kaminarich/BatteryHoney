@@ -3,11 +3,21 @@ import java.io.File
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.lsposed.lsparanoid")
 }
 
 val generatedRustAssetsDir = layout.buildDirectory.dir("generated/rustAssets")
+val generatedRustJniLibsDir = layout.buildDirectory.dir("generated/rustJniLibs")
 val nativeDir = rootProject.file("native")
-val rustBinaries = listOf("batteryhoney-bin", "autocut-bin", "bypass-bin")
+
+lsparanoid {
+    seed = 0x5B31C9A7
+    classFilter = { cls ->
+        cls.startsWith("battery.honey.") && !cls.startsWith("battery.honey.a.")
+    }
+    includeDependencies = false
+    variantFilter = { variant -> variant.buildType == "release" }
+}
 
 android {
     namespace = "battery.honey"
@@ -17,8 +27,12 @@ android {
         applicationId = "battery.honey"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
+        versionCode = 9
         versionName = "8.1-Awaken"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
 
         vectorDrawables {
             useSupportLibrary = true
@@ -28,6 +42,7 @@ android {
     sourceSets {
         getByName("main") {
             assets.srcDir(generatedRustAssetsDir)
+            jniLibs.srcDir(generatedRustJniLibsDir)
         }
     }
 
@@ -47,6 +62,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -68,6 +84,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs += listOf(
+            "-Xno-param-assertions",
+            "-Xno-call-assertions",
+            "-Xno-receiver-assertions"
+        )
     }
 
     buildFeatures {
@@ -81,6 +102,9 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/*.kotlin_module"
+            excludes += "/META-INF/*.version"
+            excludes += "/kotlin/**"
         }
         jniLibs {
             useLegacyPackaging = false
@@ -88,58 +112,35 @@ android {
     }
 }
 
-fun findAndroidNdkClang(): String {
-    val explicit = System.getenv("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER")
-    if (!explicit.isNullOrBlank() && File(explicit).exists()) return explicit
-
-    val ndkCandidates = buildList {
-        System.getenv("ANDROID_NDK_HOME")?.let { add(File(it)) }
-        System.getenv("ANDROID_NDK_ROOT")?.let { add(File(it)) }
-        val sdkRoot = System.getenv("ANDROID_HOME")
-            ?: System.getenv("ANDROID_SDK_ROOT")
-            ?: "/opt/android-sdk"
-        File(sdkRoot, "ndk").listFiles()?.filter { it.isDirectory }
-            ?.sortedByDescending { it.name }
-            ?.let { addAll(it) }
-    }
-
-    val hostTags = listOf("linux-x86_64", "darwin-x86_64", "darwin-arm64")
-    for (ndk in ndkCandidates) {
-        for (host in hostTags) {
-            val clang = File(ndk, "toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android26-clang")
-            if (clang.exists()) return clang.absolutePath
-        }
-    }
-    throw GradleException(
-        "Could not locate Android NDK aarch64-linux-android26-clang. " +
-            "Set ANDROID_NDK_HOME or CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER."
-    )
-}
-
 val buildRustBinaries by tasks.registering {
-    description = "Compiles native Rust daemons for aarch64-linux-android and stages them into generated assets/bin/"
+    description = "Builds LLVM-20 Amice-obfuscated native Rust daemons and libbhguard.so for arm64-v8a"
     inputs.files(fileTree(nativeDir) {
-        include("Cargo.toml", "Cargo.lock", "**/Cargo.toml", "**/src/**/*.rs")
+        include(
+            "Cargo.toml",
+            "Cargo.lock",
+            "**/Cargo.toml",
+            "**/build.rs",
+            "**/exports.map",
+            "**/src/**/*.rs",
+            "tools/build_native.py"
+        )
     })
     outputs.dir(generatedRustAssetsDir)
+    outputs.dir(generatedRustJniLibsDir)
 
     doLast {
-        val linker = findAndroidNdkClang()
-        val cargoBin = System.getenv("CARGO") ?: "cargo"
+        val assetsOut = generatedRustAssetsDir.get().asFile
+        val jniOut = generatedRustJniLibsDir.get().asFile
+        val script = File(nativeDir, "tools/build_native.py")
         exec {
-            workingDir = nativeDir
-            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", linker)
-            environment("RUSTFLAGS", "-D warnings")
-            commandLine(cargoBin, "build", "--release", "--target", "aarch64-linux-android")
-        }
-        val binDir = File(generatedRustAssetsDir.get().asFile, "bin")
-        binDir.mkdirs()
-        val outDir = File(nativeDir, "target/aarch64-linux-android/release")
-        for (bin in rustBinaries) {
-            val src = File(outDir, bin)
-            val dst = File(binDir, bin)
-            src.copyTo(dst, overwrite = true)
-            dst.setExecutable(true, false)
+            workingDir = rootProject.projectDir
+            commandLine(
+                "python3",
+                script.absolutePath,
+                "--target", "aarch64-linux-android",
+                "--assets-out", assetsOut.absolutePath,
+                "--jnilibs-out", jniOut.absolutePath
+            )
         }
     }
 }

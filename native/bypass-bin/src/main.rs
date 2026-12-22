@@ -1,51 +1,18 @@
-//! bypass-bin — charging bypass daemon for BatteryHoney 8.1+.
-//!
-//! Reversed from BatteryHoney 8.0's C++ bypass-bin and rewritten in Rust:
-//! * Watches /data/local/tmp/BatteryHoney/txt/bypass.txt via inotify + poll.
-//! * Supports dedicated MTK/Transsion bypass nodes (exact v8.0 list) plus safe
-//!   standard Qualcomm/generic power_supply fallback nodes if no dedicated node exists.
-//! * Cleanly restores charging (and 0644 permissions) when set to "off" or on SIGTERM/SIGINT.
-
-use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::raw::{c_char, c_int, c_short, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::io::Write;
+use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-#[cfg(target_os = "android")]
-type NfdsT = u32;
-#[cfg(not(target_os = "android"))]
-type NfdsT = std::os::raw::c_ulong;
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
-}
-
-extern "C" {
-    fn inotify_init1(flags: c_int) -> c_int;
-    fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
-    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
-    fn chmod(path: *const c_char, mode: u32) -> c_int;
-    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-}
-
-const IN_NONBLOCK: c_int = 0o4000;
-const IN_CLOEXEC: c_int = 0o2000000;
-const IN_MODIFY: u32 = 0x0000_0002;
-const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-const IN_MOVED_TO: u32 = 0x0000_0080;
-const POLLIN: c_short = 0x001;
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
+use bh_link::{
+    check_periodic_gate, chmod_path, dyn_close, dyn_inotify_add_watch, dyn_inotify_init1, dyn_poll,
+    dyn_read, dyn_signal, emit_code, read_auth_config, runtime_const, startup_gate, zs, PollFd,
+    BIN_ID_BYPASS, EXIT_REGION_LOCKED, EXIT_SECURITY_REFUSED, IN_CLOEXEC, IN_CLOSE_WRITE,
+    IN_MODIFY, IN_MOVED_TO, IN_NONBLOCK, POLLIN, SIGINT, SIGTERM,
+};
+use zeroize::Zeroize;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -53,43 +20,23 @@ extern "C" fn on_signal(_sig: c_int) {
     RUNNING.store(false, Ordering::SeqCst);
 }
 
-macro_rules! log {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(io::stdout().lock(), "[bypass] {}", format_args!($($arg)*));
-    }};
+#[derive(Clone, Copy)]
+enum BypassValKind {
+    OneZero,
+    ZeroOne,
+    MtkPair,
 }
 
-struct BypassNode {
-    path: &'static str,
-    enable: &'static str,
-    disable: &'static str,
-}
-
-const PRIMARY_NODES: [BypassNode; 4] = [
-    BypassNode { path: "/sys/devices/platform/charger/bypass_charger", enable: "1\n", disable: "0\n" },
-    BypassNode { path: "/proc/mtk_battery_cmd/current_cmd", enable: "1 0\n", disable: "0 0\n" },
-    BypassNode { path: "/sys/devices/platform/charger/tran_aichg_disable_charger", enable: "1\n", disable: "0\n" },
-    BypassNode { path: "/sys/devices/platform/mt-battery/disable_charger", enable: "1\n", disable: "0\n" },
-];
-
-const FALLBACK_NODES: [BypassNode; 4] = [
-    BypassNode { path: "/sys/class/power_supply/battery/input_suspend", enable: "1\n", disable: "0\n" },
-    BypassNode { path: "/sys/class/power_supply/main/input_suspend", enable: "1\n", disable: "0\n" },
-    BypassNode { path: "/sys/class/power_supply/battery/charging_enabled", enable: "0\n", disable: "1\n" },
-    BypassNode { path: "/sys/class/power_supply/battery/battery_charging_enabled", enable: "0\n", disable: "1\n" },
-];
-
-fn chmod_path(p: &Path, mode: u32) {
-    if let Ok(c) = CString::new(p.as_os_str().as_bytes()) {
-        unsafe { chmod(c.as_ptr(), mode) };
-    }
+struct ActiveBypassNode {
+    path: PathBuf,
+    kind: BypassValKind,
 }
 
 fn write_node(path: &Path, value: &str, final_mode: u32) -> bool {
     if !path.exists() {
         return false;
     }
-    chmod_path(path, 0o644);
+    chmod_path(path, runtime_const(0) as u32);
     let ok = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -102,21 +49,48 @@ fn write_node(path: &Path, value: &str, final_mode: u32) -> bool {
     ok
 }
 
-fn scan_nodes() -> Vec<&'static BypassNode> {
-    let found: Vec<&'static BypassNode> = PRIMARY_NODES.iter().filter(|n| Path::new(n.path).exists()).collect();
+fn scan_nodes() -> Vec<ActiveBypassNode> {
+    let primary = [
+        (zs!("/sys/devices/platform/charger/bypass_charger"), BypassValKind::OneZero),
+        (zs!("/proc/mtk_battery_cmd/current_cmd"), BypassValKind::MtkPair),
+        (zs!("/sys/devices/platform/charger/tran_aichg_disable_charger"), BypassValKind::OneZero),
+        (zs!("/sys/devices/platform/mt-battery/disable_charger"), BypassValKind::OneZero),
+    ];
+    let mut found = Vec::new();
+    for (p, kind) in &primary {
+        if Path::new(p.as_str()).exists() {
+            found.push(ActiveBypassNode { path: PathBuf::from(p.as_str()), kind: *kind });
+        }
+    }
     if !found.is_empty() {
         return found;
     }
-    FALLBACK_NODES.iter().filter(|n| Path::new(n.path).exists()).collect()
+    let fallback = [
+        (zs!("/sys/class/power_supply/battery/input_suspend"), BypassValKind::OneZero),
+        (zs!("/sys/class/power_supply/main/input_suspend"), BypassValKind::OneZero),
+        (zs!("/sys/class/power_supply/battery/charging_enabled"), BypassValKind::ZeroOne),
+        (zs!("/sys/class/power_supply/battery/battery_charging_enabled"), BypassValKind::ZeroOne),
+    ];
+    for (p, kind) in &fallback {
+        if Path::new(p.as_str()).exists() {
+            found.push(ActiveBypassNode { path: PathBuf::from(p.as_str()), kind: *kind });
+        }
+    }
+    found
 }
 
-fn apply_bypass(nodes: &[&BypassNode], enabled: bool) {
-    let mode = if enabled { 0o444 } else { 0o644 };
+fn apply_bypass(nodes: &[ActiveBypassNode], enabled: bool) {
+    let mode = if enabled { runtime_const(1) } else { runtime_const(0) } as u32;
     for n in nodes {
-        let val = if enabled { n.enable } else { n.disable };
-        let ok = write_node(Path::new(n.path), val, mode);
-        log!("{} -> {} ({})", n.path, val.trim(), if ok { "ok" } else { "failed" });
+        let val = match (n.kind, enabled) {
+            (BypassValKind::OneZero, true) | (BypassValKind::ZeroOne, false) => zs!("1\n"),
+            (BypassValKind::OneZero, false) | (BypassValKind::ZeroOne, true) => zs!("0\n"),
+            (BypassValKind::MtkPair, true) => zs!("1 0\n"),
+            (BypassValKind::MtkPair, false) => zs!("0 0\n"),
+        };
+        let _ = write_node(&n.path, val.as_str(), mode);
     }
+    emit_code(0x40, if enabled { 1 } else { 0 });
 }
 
 struct Watcher {
@@ -125,26 +99,24 @@ struct Watcher {
 
 impl Watcher {
     fn new(dir: &Path) -> Option<Self> {
-        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        let fd = dyn_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if fd < 0 {
             return None;
         }
-        if let Ok(c) = CString::new(dir.as_os_str().as_bytes()) {
-            let mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO;
-            if unsafe { inotify_add_watch(fd, c.as_ptr(), mask) } >= 0 {
-                return Some(Watcher { fd });
-            }
+        let mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO;
+        if dyn_inotify_add_watch(fd, dir, mask) >= 0 {
+            return Some(Watcher { fd });
         }
-        unsafe { close(fd) };
+        dyn_close(fd);
         None
     }
 
     fn wait(&self, timeout_ms: c_int) {
         let mut p = PollFd { fd: self.fd, events: POLLIN, revents: 0 };
-        let r = unsafe { poll(&mut p, 1, timeout_ms) };
+        let r = dyn_poll(&mut p, 1, timeout_ms);
         if r > 0 && (p.revents & POLLIN) != 0 {
             let mut buf = [0u8; 4096];
-            while unsafe { read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) } > 0 {}
+            while dyn_read(self.fd, &mut buf) > 0 {}
             sleep(Duration::from_millis(100));
         }
     }
@@ -152,34 +124,56 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        unsafe { close(self.fd) };
+        dyn_close(self.fd);
     }
 }
 
 fn main() {
-    unsafe {
-        signal(SIGTERM, on_signal);
-        signal(SIGINT, on_signal);
-    }
+    dyn_signal(SIGTERM, on_signal);
+    dyn_signal(SIGINT, on_signal);
+
+    let mut cfg_key = match startup_gate(BIN_ID_BYPASS) {
+        Ok(k) => k,
+        Err(rc) => {
+            emit_code(0xF0, rc as u64);
+            std::process::exit(if rc == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+        }
+    };
+
+    let def_txt = zs!("/data/local/tmp/BatteryHoney/txt");
+    #[cfg(feature = "test_harness")]
     let txt_dir = std::env::var_os("BH_TXT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/BatteryHoney/txt"));
+        .unwrap_or_else(|| PathBuf::from(def_txt.as_str()));
+    #[cfg(not(feature = "test_harness"))]
+    let txt_dir = PathBuf::from(def_txt.as_str());
+
     let _ = fs::create_dir_all(&txt_dir);
-    let config_file = txt_dir.join("bypass.txt");
+    let n_cfg = zs!("bypass.txt");
+    let config_file = txt_dir.join(n_cfg.as_str());
 
     let nodes = scan_nodes();
-    log!("bypass-bin {} starting ({} bypass node(s) found)", env!("CARGO_PKG_VERSION"), nodes.len());
+    emit_code(0x01, BIN_ID_BYPASS as u64);
     let watcher = Watcher::new(&txt_dir);
-
     let mut applied: Option<bool> = None;
 
     while RUNNING.load(Ordering::SeqCst) {
-        let want = fs::read_to_string(&config_file)
-            .map(|s| s.trim() == "on")
+        let g = check_periodic_gate();
+        if g != 0 {
+            if applied == Some(true) {
+                apply_bypass(&nodes, false);
+            }
+            cfg_key.zeroize();
+            emit_code(0xF1, g as u64);
+            std::process::exit(if g == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+        }
+
+        let v_on = zs!("on");
+        let want = read_auth_config(&cfg_key, &config_file, n_cfg.as_str())
+            .map(|s| s == v_on.as_str())
             .unwrap_or(false);
 
         if applied != Some(want) {
-            log!("bypass state -> {}", if want { "on" } else { "off" });
             apply_bypass(&nodes, want);
             applied = Some(want);
         }
@@ -192,7 +186,8 @@ fn main() {
     }
 
     if applied == Some(true) {
-        log!("termination signal — disabling bypass before exit");
         apply_bypass(&nodes, false);
     }
+    cfg_key.zeroize();
+    emit_code(0x0F, 0);
 }

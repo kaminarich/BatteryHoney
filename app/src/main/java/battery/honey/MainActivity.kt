@@ -1,6 +1,7 @@
 package battery.honey
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -51,12 +52,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.GppBad
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.PublicOff
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material3.Button
@@ -175,25 +178,141 @@ fun checkPermissions(context: Context): Boolean {
 @Composable
 fun AppNavigation(context: Context, prefs: SharedPreferences) {
     var hasPermissions by remember { mutableStateOf(checkPermissions(context)) }
+    var gateStatus by remember { mutableIntStateOf(RootUtils.gateStatus(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner) {
+    fun refreshGate() {
+        gateStatus = RootUtils.gateStatus(context)
+        hasPermissions = checkPermissions(context)
+    }
+
+    LaunchedEffect(gateStatus) {
+        if (gateStatus != RootUtils.GATE_OK) {
+            withContext(Dispatchers.IO) {
+                runCatching { context.stopService(Intent(context, HoneyService::class.java)) }
+                RootUtils.stopAllDaemons()
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasPermissions = checkPermissions(context)
+                refreshGate()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+
+        val tzReceiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                refreshGate()
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_TIMEZONE_CHANGED)
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                tzReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { context.unregisterReceiver(tzReceiver) }
+        }
     }
 
-    if (hasPermissions) {
-        MainScreen(context = context, prefs = prefs)
-    } else {
-        PermissionScreen(
-            context = context,
-            onPermissionsUpdated = { hasPermissions = checkPermissions(context) }
+    when {
+        gateStatus == RootUtils.GATE_REGION_LOCKED -> {
+            GateNoticeScreen(
+                icon = Icons.Filled.PublicOff,
+                title = "Not available in your region",
+                message = "Battery Honey is not available in your current region. Background optimization has been paused and no system settings were changed. If your region changes, the app will work again automatically without reinstalling.",
+                onRetry = { refreshGate() }
+            )
+        }
+        gateStatus != RootUtils.GATE_OK -> {
+            GateNoticeScreen(
+                icon = Icons.Filled.GppBad,
+                title = "Verification failed",
+                message = "Battery Honey could not verify its application integrity. Please install an unmodified release build.",
+                onRetry = { refreshGate() }
+            )
+        }
+        hasPermissions -> {
+            MainScreen(context = context, prefs = prefs)
+        }
+        else -> {
+            PermissionScreen(
+                context = context,
+                onPermissionsUpdated = { hasPermissions = checkPermissions(context) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun GateNoticeScreen(
+    icon: ImageVector,
+    title: String,
+    message: String,
+    onRetry: () -> Unit,
+) {
+    val tokens = LocalHoneyTokens.current
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(HoneySpacing.lg),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = tokens.accentContainer,
+            modifier = Modifier.size(64.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tokens.accent,
+                    modifier = Modifier.size(32.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(HoneySpacing.md))
+        Text(
+            text = title,
+            style = HoneyTypography.heroTitle,
+            color = tokens.textPrimary,
+            textAlign = TextAlign.Center
         )
+        Spacer(Modifier.height(HoneySpacing.xs))
+        Text(
+            text = message,
+            style = HoneyTypography.caption,
+            color = tokens.textSecondary,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(HoneySpacing.lg))
+        Button(
+            onClick = onRetry,
+            modifier = Modifier.fillMaxWidth(),
+            shape = HoneyShapes.control,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = tokens.accent,
+                contentColor = Color.White,
+            )
+        ) {
+            Text(
+                text = "Check again",
+                style = HoneyTypography.label,
+            )
+        }
     }
 }
 
@@ -406,15 +525,21 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
         scope.launch(Dispatchers.IO) {
             val intent = Intent(context, HoneyService::class.java)
             if (enabled) {
-                RootUtils.setupBinaries(context)
-                RootUtils.writeConfig("mode.txt", if (isIdleOn) "on" else "off")
-                RootUtils.writeConfig("power.txt", standbyPowerValue.roundToInt().toString())
-                RootUtils.writeConfig("powersave.txt", cpuPowerValue.roundToInt().toString())
+                if (!RootUtils.setupBinaries(context)) {
+                    isServiceOn = false
+                    daemonOnline = false
+                    prefs.edit().putBoolean("service_on", false).apply()
+                    return@launch
+                }
+                RootUtils.writeConfig(context, "mode.txt", if (isIdleOn) "on" else "off")
+                RootUtils.writeConfig(context, "power.txt", standbyPowerValue.roundToInt().toString())
+                RootUtils.writeConfig(context, "powersave.txt", cpuPowerValue.roundToInt().toString())
                 RootUtils.writeConfig(
+                    context,
                     "autocut.txt",
                     if (isAutoCutOn) autoCutValue.roundToInt().toString() else "0"
                 )
-                RootUtils.writeConfig("bypass.txt", if (isBypassOn) "on" else "off")
+                RootUtils.writeConfig(context, "bypass.txt", if (isBypassOn) "on" else "off")
                 context.startForegroundService(intent)
                 delay(400L)
                 daemonOnline = RootUtils.isServiceRunning("batteryhoney-bin")
@@ -484,7 +609,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isIdleOn = checked
                         prefs.edit().putBoolean("idle_on", checked).apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig("mode.txt", if (checked) "on" else "off")
+                            RootUtils.writeConfig(context, "mode.txt", if (checked) "on" else "off")
                         }
                     }
                 ) {
@@ -521,7 +646,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                                             .putFloat("standby_power_val", standbyPowerValue)
                                             .apply()
                                         scope.launch(Dispatchers.IO) {
-                                            RootUtils.writeConfig("power.txt", pct.toString())
+                                            RootUtils.writeConfig(context, "power.txt", pct.toString())
                                         }
                                     }
                             ) {
@@ -563,7 +688,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                                 .putFloat("standby_power_val", standbyPowerValue)
                                 .apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig("power.txt", pct.toString())
+                                RootUtils.writeConfig(context, "power.txt", pct.toString())
                             }
                         },
                         valueRange = 30f..100f,
@@ -584,7 +709,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             cpuPowerValue = pct.toFloat()
                             prefs.edit().putFloat("cpu_power_val", cpuPowerValue).apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig("powersave.txt", pct.toString())
+                                RootUtils.writeConfig(context, "powersave.txt", pct.toString())
                             }
                         },
                         valueRange = 30f..100f,
@@ -611,7 +736,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isAutoCutOn = checked
                         if (checked && isBypassOn) {
                             isBypassOn = false
-                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig("bypass.txt", "off") }
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "bypass.txt", "off") }
                         }
                         prefs.edit()
                             .putBoolean("autocut_on", isAutoCutOn)
@@ -619,6 +744,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             .apply()
                         scope.launch(Dispatchers.IO) {
                             RootUtils.writeConfig(
+                                context,
                                 "autocut.txt",
                                 if (checked) autoCutValue.roundToInt().toString() else "0"
                             )
@@ -635,7 +761,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                             autoCutValue = v.toFloat()
                             prefs.edit().putFloat("autocut_val", autoCutValue).apply()
                             scope.launch(Dispatchers.IO) {
-                                RootUtils.writeConfig("autocut.txt", v.toString())
+                                RootUtils.writeConfig(context, "autocut.txt", v.toString())
                             }
                         },
                         valueRange = 10f..99f,
@@ -660,14 +786,14 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
                         isBypassOn = checked
                         if (checked && isAutoCutOn) {
                             isAutoCutOn = false
-                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig("autocut.txt", "0") }
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig(context, "autocut.txt", "0") }
                         }
                         prefs.edit()
                             .putBoolean("bypass_on", isBypassOn)
                             .putBoolean("autocut_on", isAutoCutOn)
                             .apply()
                         scope.launch(Dispatchers.IO) {
-                            RootUtils.writeConfig("bypass.txt", if (checked) "on" else "off")
+                            RootUtils.writeConfig(context, "bypass.txt", if (checked) "on" else "off")
                         }
                     }
                 )

@@ -1,0 +1,6 @@
+{
+  global:
+    Java_battery_honey_a_a_*;
+  local:
+    *;
+};

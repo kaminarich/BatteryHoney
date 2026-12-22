@@ -1,108 +1,28 @@
-//! batteryhoney-bin — cluster-aware CPU frequency limiter for BatteryHoney 8.1+.
-//!
-//! Improvements over v8.0's C++ binary:
-//! * Dynamic CPU cluster detection preferring /sys/devices/system/cpu/cpufreq/policy*
-//!   (related_cpus + affected_cpus), with per-core cpu*/cpufreq fallback.
-//! * Real kHz percentage math per cluster (no hardcoded core IDs like 7/17/567,
-//!   no array-index frequency distortion): picks largest scaling_available_frequencies
-//!   step <= (hw_max * pct / 100), or writes exact target_freq when steps are missing
-//!   so the kernel snaps it cleanly without invented steps.
-//! * Strict scaling_min_freq <= scaling_max_freq write order (min->max when limiting,
-//!   max->min when restoring) to avoid EINVAL on every kernel.
-//! * Read-back verification of BOTH scaling_min_freq and scaling_max_freq after
-//!   every write, with retries, clear root permission logging, and a cheap periodic
-//!   guard against external services resetting limits.
-//! * Hotplug re-detection via /sys/devices/system/cpu/online, debounced inotify+poll
-//!   event loop (no busy polling), and safe removal of destructive devfreq throttling.
-//! * Retains v8.0 APK integration: /data/local/tmp/BatteryHoney/txt/{mode,power,powersave}.txt,
-//!   idle swappiness & deviceidle doze, and optional MediaTek PPM/cpudvfs support.
-
 use std::collections::BTreeSet;
-use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::raw::{c_char, c_int, c_short, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-// ───────────────────────────── libc FFI ─────────────────────────────
-
-#[cfg(target_os = "android")]
-type NfdsT = u32;
-#[cfg(not(target_os = "android"))]
-type NfdsT = std::os::raw::c_ulong;
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
-}
-
-extern "C" {
-    fn inotify_init1(flags: c_int) -> c_int;
-    fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
-    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
-    fn chmod(path: *const c_char, mode: u32) -> c_int;
-    fn geteuid() -> u32;
-    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-}
-
-const IN_NONBLOCK: c_int = 0o4000;
-const IN_CLOEXEC: c_int = 0o2000000;
-const IN_MODIFY: u32 = 0x0000_0002;
-const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-const IN_MOVED_TO: u32 = 0x0000_0080;
-const IN_CREATE: u32 = 0x0000_0100;
-const IN_DELETE: u32 = 0x0000_0200;
-
-const POLLIN: c_short = 0x001;
-const POLLERR: c_short = 0x008;
-const POLLHUP: c_short = 0x010;
-const POLLNVAL: c_short = 0x020;
-
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
+use bh_link::{
+    check_periodic_gate, chmod_path, choose_limit, clamp_percent, classify_role, decide_cpu_mode,
+    dyn_close, dyn_inotify_add_watch, dyn_inotify_init1, dyn_poll, dyn_read, dyn_signal,
+    emit_code, geteuid, judge_verify, read_auth_config, runtime_const, startup_gate, write_order,
+    zs, PollFd, BIN_ID_CPU, EXIT_REGION_LOCKED, EXIT_SECURITY_REFUSED, IN_CLOEXEC,
+    IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_MODIFY, IN_MOVED_TO, IN_NONBLOCK, POLLERR, POLLHUP,
+    POLLIN, POLLNVAL, SIGINT, SIGTERM,
+};
+use zeroize::Zeroize;
 
 static TERMINATE: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: c_int) {
     TERMINATE.store(true, Ordering::SeqCst);
 }
-
-// ───────────────────────────── logging ─────────────────────────────
-
-macro_rules! log {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(io::stdout().lock(), "[batteryhoney] {}", format_args!($($arg)*));
-    }};
-}
-
-// ───────────────────────────── config ─────────────────────────────
-
-const PERCENT_MIN: i64 = 30;
-const PERCENT_MAX: i64 = 100;
-const WRITE_RETRIES: u32 = 3;
-const WRITE_RETRY_DELAY: Duration = Duration::from_millis(30);
-const DEBOUNCE_STEP_MS: c_int = 150;
-const DEBOUNCE_MAX: Duration = Duration::from_millis(600);
-
-const SWAPPINESS_PATH: &str = "/proc/sys/vm/swappiness";
-const MTK_DEBUG_PATH: &str = "/proc/cpudvfs/cpufreq_debug";
-const MTK_PPM_MIN: &str = "/proc/ppm/policy/hard_userlimit_min_cpu_freq";
-const MTK_PPM_MAX: &str = "/proc/ppm/policy/hard_userlimit_max_cpu_freq";
-
-const BACKLIGHT_CANDIDATES: [&str; 3] = [
-    "/sys/devices/platform/soc/5e00000.qcom,mdss_mdp/backlight/panel0-backlight/brightness",
-    "/sys/class/leds/lcd-backlight/brightness",
-    "/sys/class/backlight/panel0-backlight/brightness",
-];
 
 struct Config {
     cpu_root: PathBuf,
@@ -113,44 +33,89 @@ struct Config {
     guard_interval: Duration,
     idle_interval: Duration,
     screen_poll_interval: Duration,
-    /// Enable Android/MTK system tweaks (swappiness, deviceidle, MTK PPM/cpudvfs).
-    /// Automatically disabled when BH_CPU_ROOT is overridden for tests.
     sys_tweaks: bool,
+    cfg_key: [u8; 32],
 }
 
+impl Drop for Config {
+    fn drop(&mut self) {
+        self.cfg_key.zeroize();
+    }
+}
+
+#[cfg(feature = "test_harness")]
 fn env_path(key: &str, default: &str) -> PathBuf {
     std::env::var_os(key).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default))
 }
 
+#[cfg(feature = "test_harness")]
 fn env_secs(key: &str, default: u64) -> Duration {
     let secs = std::env::var(key).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default);
     Duration::from_secs(secs.max(1))
 }
 
 impl Config {
-    fn from_env() -> Self {
-        let custom_cpu = std::env::var_os("BH_CPU_ROOT").is_some();
-        let cpu_root = env_path("BH_CPU_ROOT", "/sys/devices/system/cpu");
-        let cpu_root = fs::canonicalize(&cpu_root).unwrap_or(cpu_root);
-        let txt_dir = env_path("BH_TXT_DIR", "/data/local/tmp/BatteryHoney/txt");
-        let mode_dir = std::env::var_os("BH_CORTEX_DIR").map(PathBuf::from).unwrap_or_else(|| txt_dir.clone());
-        let power_dir = std::env::var_os("BH_TMP_DIR").map(PathBuf::from).unwrap_or_else(|| txt_dir.clone());
-        let no_tweaks = custom_cpu || std::env::var("BH_NO_SYS_TWEAKS").ok().as_deref() == Some("1");
+    fn build(cfg_key: [u8; 32]) -> Self {
+        let def_cpu = zs!("/sys/devices/system/cpu");
+        let def_txt = zs!("/data/local/tmp/BatteryHoney/txt");
+        let f_mode = zs!("mode.txt");
+        let f_power = zs!("power.txt");
+        let f_psave = zs!("powersave.txt");
+
+        #[cfg(feature = "test_harness")]
+        let (cpu_root, mode_file, power_file, powersave_file, backlight_override, guard_interval, idle_interval, screen_poll_interval, sys_tweaks) = {
+            let custom_cpu = std::env::var_os("BH_CPU_ROOT").is_some();
+            let raw_cpu = env_path("BH_CPU_ROOT", def_cpu.as_str());
+            let cpu_root = fs::canonicalize(&raw_cpu).unwrap_or(raw_cpu);
+            let txt_dir = env_path("BH_TXT_DIR", def_txt.as_str());
+            let mode_dir = std::env::var_os("BH_CORTEX_DIR").map(PathBuf::from).unwrap_or_else(|| txt_dir.clone());
+            let power_dir = std::env::var_os("BH_TMP_DIR").map(PathBuf::from).unwrap_or_else(|| txt_dir.clone());
+            let no_tweaks = custom_cpu || std::env::var("BH_NO_SYS_TWEAKS").ok().as_deref() == Some("1");
+            (
+                cpu_root,
+                mode_dir.join(f_mode.as_str()),
+                power_dir.join(f_power.as_str()),
+                txt_dir.join(f_psave.as_str()),
+                std::env::var_os("BH_BACKLIGHT").map(PathBuf::from),
+                env_secs("BH_GUARD_INTERVAL_SECS", runtime_const(4)),
+                env_secs("BH_IDLE_INTERVAL_SECS", runtime_const(5)),
+                env_secs("BH_SCREEN_POLL_SECS", 10),
+                !no_tweaks,
+            )
+        };
+
+        #[cfg(not(feature = "test_harness"))]
+        let (cpu_root, mode_file, power_file, powersave_file, backlight_override, guard_interval, idle_interval, screen_poll_interval, sys_tweaks) = {
+            let raw_cpu = PathBuf::from(def_cpu.as_str());
+            let cpu_root = fs::canonicalize(&raw_cpu).unwrap_or(raw_cpu);
+            let txt_dir = PathBuf::from(def_txt.as_str());
+            (
+                cpu_root,
+                txt_dir.join(f_mode.as_str()),
+                txt_dir.join(f_power.as_str()),
+                txt_dir.join(f_psave.as_str()),
+                None,
+                Duration::from_secs(runtime_const(4).max(1)),
+                Duration::from_secs(runtime_const(5).max(1)),
+                Duration::from_secs(10),
+                true,
+            )
+        };
+
         Config {
             cpu_root,
-            mode_file: mode_dir.join("mode.txt"),
-            power_file: power_dir.join("power.txt"),
-            powersave_file: txt_dir.join("powersave.txt"),
-            backlight_override: std::env::var_os("BH_BACKLIGHT").map(PathBuf::from),
-            guard_interval: env_secs("BH_GUARD_INTERVAL_SECS", 15),
-            idle_interval: env_secs("BH_IDLE_INTERVAL_SECS", 60),
-            screen_poll_interval: env_secs("BH_SCREEN_POLL_SECS", 10),
-            sys_tweaks: !no_tweaks,
+            mode_file,
+            power_file,
+            powersave_file,
+            backlight_override,
+            guard_interval,
+            idle_interval,
+            screen_poll_interval,
+            sys_tweaks,
+            cfg_key,
         }
     }
 }
-
-// ───────────────────────────── small helpers ─────────────────────────────
 
 fn read_trim(p: &Path) -> io::Result<String> {
     Ok(fs::read_to_string(p)?.trim().to_string())
@@ -160,13 +125,6 @@ fn read_u64(p: &Path) -> Option<u64> {
     read_trim(p).ok()?.parse().ok()
 }
 
-fn chmod_path(p: &Path, mode: u32) {
-    if let Ok(c) = CString::new(p.as_os_str().as_bytes()) {
-        unsafe { chmod(c.as_ptr(), mode) };
-    }
-}
-
-/// Parses kernel cpu lists: "0-3,6", "0 1 2 3", "4-7".
 fn parse_cpu_list(s: &str) -> BTreeSet<u32> {
     let mut set = BTreeSet::new();
     for part in s.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -191,27 +149,6 @@ fn read_cpu_list(p: &Path) -> BTreeSet<u32> {
     read_trim(p).map(|s| parse_cpu_list(&s)).unwrap_or_default()
 }
 
-fn fmt_cpus(cores: &[u32]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < cores.len() {
-        let start = cores[i];
-        let mut end = start;
-        while i + 1 < cores.len() && cores[i + 1] == end + 1 {
-            i += 1;
-            end = cores[i];
-        }
-        out.push(if start == end { start.to_string() } else { format!("{start}-{end}") });
-        i += 1;
-    }
-    out.join(",")
-}
-
-fn fmt_opt(v: Option<u64>) -> String {
-    v.map(|v| v.to_string()).unwrap_or_else(|| "unreadable".into())
-}
-
-/// Entries of `dir` named `<prefix><digits>`, sorted by number.
 fn numbered_entries(dir: &Path, prefix: &str) -> Vec<(u32, PathBuf)> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
@@ -240,42 +177,14 @@ fn run_cmd_quiet(program: &str, args: &[&str]) {
         .status();
 }
 
-// ───────────────────────────── cluster detection ─────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Role {
-    Single,
-    Efficiency,
-    Mid,
-    Performance,
-    Prime,
-}
-
-impl Role {
-    fn label(self) -> &'static str {
-        match self {
-            Role::Single => "single-tier",
-            Role::Efficiency => "efficiency",
-            Role::Mid => "mid",
-            Role::Performance => "performance",
-            Role::Prime => "prime",
-        }
-    }
-}
-
 struct Cluster {
     index: usize,
-    role: Role,
+    _role: u8,
     policy_id: Option<u32>,
     cores: Vec<u32>,
-    /// /sys/devices/system/cpu/cpufreq/policyN when exposed by the kernel.
     policy_dir: Option<PathBuf>,
-    /// Directory the hardware info was read from.
-    info_dir: PathBuf,
     hw_min: u64,
     hw_max: u64,
-    /// Sorted ascending kHz steps from scaling_available_frequencies.
-    /// Empty when scaling_available_frequencies is absent (kernel snaps target_freq).
     steps: Vec<u64>,
 }
 
@@ -285,27 +194,27 @@ struct HwInfo {
     steps: Vec<u64>,
 }
 
-fn read_hw(dir: &Path) -> Result<HwInfo, String> {
-    let min = read_u64(&dir.join("cpuinfo_min_freq")).ok_or("cpuinfo_min_freq unreadable")?;
-    let max = read_u64(&dir.join("cpuinfo_max_freq")).ok_or("cpuinfo_max_freq unreadable")?;
+fn read_hw(dir: &Path) -> Option<HwInfo> {
+    let f_min = zs!("cpuinfo_min_freq");
+    let f_max = zs!("cpuinfo_max_freq");
+    let f_steps = zs!("scaling_available_frequencies");
+    let min = read_u64(&dir.join(f_min.as_str()))?;
+    let max = read_u64(&dir.join(f_max.as_str()))?;
     if max == 0 || min > max {
-        return Err(format!("bogus cpuinfo range {min}..{max} kHz"));
+        return None;
     }
-    // Only use scaling_available_frequencies; if absent, leave steps empty so
-    // we write exact target_freq and let the kernel snap it (never invent steps).
-    let mut steps: Vec<u64> = read_trim(&dir.join("scaling_available_frequencies"))
+    let mut steps: Vec<u64> = read_trim(&dir.join(f_steps.as_str()))
         .map(|s| s.split_whitespace().filter_map(|t| t.parse::<u64>().ok()).collect())
         .unwrap_or_default();
     steps.retain(|&f| f >= min && f <= max);
     steps.sort_unstable();
     steps.dedup();
-    Ok(HwInfo { min, max, steps })
+    Some(HwInfo { min, max, steps })
 }
 
 struct Detected {
     clusters: Vec<Cluster>,
-    notes: Vec<String>,
-    signature: String,
+    sig_hash: u64,
 }
 
 fn detect(root: &Path) -> Detected {
@@ -316,14 +225,19 @@ fn detect(root: &Path) -> Detected {
         info: PathBuf,
         guessed: bool,
     }
-    let mut notes = Vec::new();
     let mut covered: BTreeSet<u32> = BTreeSet::new();
     let mut raws: Vec<Raw> = Vec::new();
 
-    // 1) Prefer cpufreq/policy*: each policy already represents one cluster.
-    for (n, dir) in numbered_entries(&root.join("cpufreq"), "policy") {
-        let mut cores = read_cpu_list(&dir.join("related_cpus"));
-        cores.extend(read_cpu_list(&dir.join("affected_cpus")));
+    let d_cpufreq = zs!("cpufreq");
+    let p_policy = zs!("policy");
+    let f_rel = zs!("related_cpus");
+    let f_aff = zs!("affected_cpus");
+    let p_cpu = zs!("cpu");
+
+    // 1) Prefer cpufreq/policy*
+    for (n, dir) in numbered_entries(&root.join(d_cpufreq.as_str()), p_policy.as_str()) {
+        let mut cores = read_cpu_list(&dir.join(f_rel.as_str()));
+        cores.extend(read_cpu_list(&dir.join(f_aff.as_str())));
         if cores.is_empty() {
             cores.insert(n);
         }
@@ -341,17 +255,17 @@ fn detect(root: &Path) -> Detected {
         });
     }
 
-    // 2) Fallback: per-core cpu*/cpufreq not covered by any policy*.
-    for (n, cpudir) in numbered_entries(root, "cpu") {
+    // 2) Fallback: per-core cpu*/cpufreq not covered by policy*
+    for (n, cpudir) in numbered_entries(root, p_cpu.as_str()) {
         if covered.contains(&n) {
             continue;
         }
-        let fdir = cpudir.join("cpufreq");
+        let fdir = cpudir.join(d_cpufreq.as_str());
         if !fdir.is_dir() {
             continue;
         }
-        let mut cores = read_cpu_list(&fdir.join("related_cpus"));
-        cores.extend(read_cpu_list(&fdir.join("affected_cpus")));
+        let mut cores = read_cpu_list(&fdir.join(f_rel.as_str()));
+        cores.extend(read_cpu_list(&fdir.join(f_aff.as_str())));
         let guessed = cores.is_empty();
         cores.insert(n);
         cores.retain(|c| !covered.contains(c));
@@ -359,24 +273,28 @@ fn detect(root: &Path) -> Detected {
         raws.push(Raw { cores, policy_id: None, policy: None, info: fdir, guessed });
     }
 
-    // 3) Read hardware info; cores without domain info are grouped by
-    //    topology/cluster_id + identical frequency table.
-    let mut built: Vec<(Option<String>, Cluster)> = Vec::new();
+    // 3) Read hardware bounds and group unmapped cores by cluster_id + frequency table
+    let mut built: Vec<(Option<Vec<u64>>, Cluster)> = Vec::new();
+    let d_topo = zs!("topology");
+    let f_cid = zs!("cluster_id");
     for r in raws {
-        let hw = match read_hw(&r.info) {
-            Ok(hw) => hw,
-            Err(e) => {
-                notes.push(format!(
-                    "{} skipped: {e} (inactive policy / cores offline?)",
-                    r.info.display()
-                ));
-                continue;
-            }
+        let Some(hw) = read_hw(&r.info) else {
+            continue;
         };
         let key = if r.guessed {
             let first = *r.cores.iter().next().unwrap_or(&0);
-            let cid = read_trim(&root.join(format!("cpu{first}/topology/cluster_id"))).unwrap_or_default();
-            Some(format!("{cid}|{}|{}|{:?}", hw.min, hw.max, hw.steps))
+            let mut cdir = String::from(p_cpu.as_str());
+            cdir.push_str(&first.to_string());
+            let cid = read_trim(&root.join(cdir).join(d_topo.as_str()).join(f_cid.as_str()))
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(u64::MAX);
+            let mut k = Vec::with_capacity(3 + hw.steps.len());
+            k.push(cid);
+            k.push(hw.min);
+            k.push(hw.max);
+            k.extend_from_slice(&hw.steps);
+            Some(k)
         } else {
             None
         };
@@ -384,11 +302,6 @@ fn detect(root: &Path) -> Detected {
             if let Some((_, c)) = built.iter_mut().find(|(bk, _)| bk.as_ref() == Some(k)) {
                 c.cores.extend(r.cores.iter().copied());
                 c.cores.sort_unstable();
-                notes.push(format!(
-                    "cpu{} has no related_cpus; grouped with cores {} by cluster_id/frequency table",
-                    fmt_cpus(&r.cores.iter().copied().collect::<Vec<_>>()),
-                    fmt_cpus(&c.cores)
-                ));
                 continue;
             }
         }
@@ -396,11 +309,10 @@ fn detect(root: &Path) -> Detected {
             key,
             Cluster {
                 index: 0,
-                role: Role::Single,
+                _role: 0,
                 policy_id: r.policy_id,
                 cores: r.cores.into_iter().collect(),
                 policy_dir: r.policy,
-                info_dir: r.info,
                 hw_min: hw.min,
                 hw_max: hw.max,
                 steps: hw.steps,
@@ -409,108 +321,73 @@ fn detect(root: &Path) -> Detected {
     }
     let mut clusters: Vec<Cluster> = built.into_iter().map(|(_, c)| c).collect();
 
-    // 4) Order by max frequency and assign roles.
+    // 4) Sort by max frequency and classify roles via LLVM-obfuscated bh-core
     clusters.sort_by_key(|c| (c.hw_max, c.cores.first().copied().unwrap_or(0)));
     let mut levels: Vec<u64> = clusters.iter().map(|c| c.hw_max).collect();
     levels.dedup();
     let lowest = levels.first().copied().unwrap_or(0);
     let highest = levels.last().copied().unwrap_or(0);
+    let tiers = levels.len();
+    let mut sig: u64 = 0xCBF2_9CE4_8422_2325;
     for (i, c) in clusters.iter_mut().enumerate() {
         c.index = i;
-        c.role = if levels.len() <= 1 {
-            Role::Single
-        } else if c.hw_max == lowest {
-            Role::Efficiency
-        } else if c.hw_max == highest {
-            if levels.len() >= 3 { Role::Prime } else { Role::Performance }
-        } else {
-            Role::Mid
-        };
+        c._role = classify_role(c.hw_max, lowest, highest, tiers);
+        sig = (sig ^ c.hw_min ^ c.hw_max ^ (c.cores.len() as u64)).wrapping_mul(0x100000001B3);
+        for &core in &c.cores {
+            sig = (sig ^ (core as u64)).wrapping_mul(0x100000001B3);
+        }
     }
 
-    let signature = format!(
-        "{:?}|{:?}",
-        clusters.iter().map(|c| (&c.cores, c.hw_min, c.hw_max, &c.steps)).collect::<Vec<_>>(),
-        notes
-    );
-    Detected { clusters, notes, signature }
+    Detected { clusters, sig_hash: sig }
 }
 
-/// sysfs directories to control for a cluster.
-/// Prefers the single shared cpufreq/policyN directory (never writes per-core
-/// separately when a shared policy exists). Falls back to online cpuN/cpufreq
-/// directories (canonicalized and deduplicated) only when no policy dir exists.
 fn control_dirs(c: &Cluster, root: &Path, online: Option<&BTreeSet<u32>>) -> Vec<PathBuf> {
     let is_online = |core: &u32| online.map_or(true, |s| s.contains(core));
     if !c.cores.iter().any(is_online) {
         return Vec::new();
     }
+    let f_smax = zs!("scaling_max_freq");
     if let Some(p) = &c.policy_dir {
-        if p.join("scaling_max_freq").exists() {
+        if p.join(f_smax.as_str()).exists() {
             return vec![fs::canonicalize(p).unwrap_or_else(|_| p.clone())];
         }
     }
+    let p_cpu = zs!("cpu");
+    let d_cpufreq = zs!("cpufreq");
     let mut seen = BTreeSet::new();
     c.cores
         .iter()
         .filter(|core| is_online(core))
-        .map(|core| root.join(format!("cpu{core}/cpufreq")))
-        .filter(|d| d.join("scaling_max_freq").exists())
+        .map(|core| {
+            let mut n = String::from(p_cpu.as_str());
+            n.push_str(&core.to_string());
+            root.join(n).join(d_cpufreq.as_str())
+        })
+        .filter(|d| d.join(f_smax.as_str()).exists())
         .map(|d| fs::canonicalize(&d).unwrap_or(d))
         .filter(|d| seen.insert(d.clone()))
         .collect()
 }
 
-/// Returns (target_freq_khz, value_to_write_khz) for a percentage of cluster max.
-/// * If scaling_available_frequencies is present: largest step <= target (or min step).
-/// * If missing: exact target_freq (clamped to [hw_min, hw_max]) so the kernel snaps it.
-fn choose_limit(c: &Cluster, pct: u32) -> (u64, u64) {
-    if pct >= 100 {
-        return (c.hw_max, c.hw_max);
-    }
-    let target = c.hw_max * pct as u64 / 100;
-    let chosen = if c.steps.is_empty() {
-        target.clamp(c.hw_min, c.hw_max)
+fn knob_file(knob: u8) -> bh_link::ZeroStr {
+    if knob == 0 {
+        zs!("scaling_min_freq")
     } else {
-        c.steps
-            .iter()
-            .copied()
-            .filter(|&s| s <= target)
-            .max()
-            .unwrap_or(c.steps[0])
-    };
-    (target, chosen)
-}
-
-// ───────────────────────────── sysfs writing ─────────────────────────────
-
-#[derive(Clone, Copy)]
-enum Knob {
-    Min,
-    Max,
-}
-
-impl Knob {
-    fn file(self) -> &'static str {
-        match self {
-            Knob::Min => "scaling_min_freq",
-            Knob::Max => "scaling_max_freq",
-        }
+        zs!("scaling_max_freq")
     }
 }
 
 enum WriteErr {
     PermissionDenied,
     Missing,
-    Other(String),
+    Other,
 }
 
 fn write_raw(path: &Path, content: &str) -> io::Result<()> {
     match OpenOptions::new().write(true).truncate(true).open(path) {
         Ok(mut f) => f.write_all(content.as_bytes()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied && unsafe { geteuid() } == 0 => {
-            // Recover nodes left chmod 0444 by older BatteryHoney builds.
-            chmod_path(path, 0o644);
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && geteuid() == 0 => {
+            chmod_path(path, runtime_const(0) as u32);
             let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
             f.write_all(content.as_bytes())
         }
@@ -519,187 +396,159 @@ fn write_raw(path: &Path, content: &str) -> io::Result<()> {
 }
 
 fn write_value(path: &Path, v: u64) -> io::Result<()> {
-    write_raw(path, &format!("{v}\n"))
+    let mut buf = v.to_string();
+    buf.push('\n');
+    write_raw(path, &buf)
 }
 
-/// Writes `wanted` to `knob` and verifies by reading back BOTH scaling_min_freq
-/// and scaling_max_freq after every write. Retries on transient mismatch.
 fn write_verified(
     dir: &Path,
-    knob: Knob,
+    knob: u8,
     wanted: u64,
     hw_min: u64,
     hw_max: u64,
     allow_kernel_snap: bool,
 ) -> Result<(), WriteErr> {
-    let path = dir.join(knob.file());
-    let mut last = String::new();
-    for attempt in 0..WRITE_RETRIES {
+    let kf = knob_file(knob);
+    let path = dir.join(kf.as_str());
+    let f_min = zs!("scaling_min_freq");
+    let f_max = zs!("scaling_max_freq");
+    let mut ok_flag = false;
+
+    for attempt in 0..3u32 {
         if attempt > 0 {
-            sleep(WRITE_RETRY_DELAY);
+            sleep(Duration::from_millis(30));
         }
         match write_value(&path, wanted) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(WriteErr::PermissionDenied),
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(WriteErr::Missing),
-            Err(e) => {
-                last = format!("write: {e}");
-                continue;
-            }
+            Err(_) => continue,
         }
-        let rmin = read_u64(&dir.join(Knob::Min.file()));
-        let rmax = read_u64(&dir.join(Knob::Max.file()));
+        let rmin = read_u64(&dir.join(f_min.as_str()));
+        let rmax = read_u64(&dir.join(f_max.as_str()));
         match (knob, rmin, rmax) {
-            (Knob::Min, Some(mn), Some(mx)) if mn == wanted && mn <= mx => return Ok(()),
-            (Knob::Max, Some(mn), Some(mx)) if mx == wanted && mn <= mx => return Ok(()),
-            (Knob::Max, Some(mn), Some(mx))
-                if allow_kernel_snap && mn <= mx && mx >= hw_min && mx <= hw_max =>
-            {
+            (0, Some(mn), Some(mx)) if mn == wanted && mn <= mx => return Ok(()),
+            (1, Some(mn), Some(mx)) if mx == wanted && mn <= mx => return Ok(()),
+            (1, Some(mn), Some(mx)) if allow_kernel_snap && mn <= mx && mx >= hw_min && mx <= hw_max => {
                 if mx == hw_max && wanted < hw_max && attempt == 0 {
-                    last = "max still at hw_max".into();
                     continue;
                 }
                 return Ok(());
             }
-            (_, Some(_), Some(_)) => last = "value did not stick".into(),
-            _ => last = "read-back failed".into(),
+            (_, Some(_), Some(_)) => {
+                ok_flag = true;
+            }
+            _ => {}
         }
     }
-    if last.is_empty() || last == "value did not stick" || last == "max still at hw_max" {
-        Ok(())
-    } else {
-        Err(WriteErr::Other(last))
-    }
+    if ok_flag { Ok(()) } else { Err(WriteErr::Other) }
 }
 
-/// Read back both scaling_min_freq and scaling_max_freq and judge against intent.
-fn verify(
-    dir: &Path,
-    want_min: u64,
-    want_max: u64,
-    hw_max: u64,
-    allow_kernel_snap: bool,
-    restoring: bool,
-) -> (Option<u64>, Option<u64>, Result<String, &'static str>) {
-    let rmin = read_u64(&dir.join(Knob::Min.file()));
-    let rmax = read_u64(&dir.join(Knob::Max.file()));
-    let verdict = match (rmin, rmax) {
-        (Some(mn), Some(mx)) if mn == want_min && mx == want_max => Ok("OK (verified)".into()),
-        (Some(mn), Some(mx)) if allow_kernel_snap && mn >= want_min && mn <= mx && mx <= hw_max => {
-            Ok(format!("OK (kernel-snapped: requested {want_max}kHz, actual {mx}kHz)"))
-        }
-        (Some(mn), Some(mx)) if !restoring && mx <= want_max && mn >= want_min && mn <= mx => {
-            Ok("OK (held tighter by a kernel/thermal/perf constraint)".into())
-        }
-        (Some(mn), Some(mx)) if restoring && mx <= want_max && mn >= want_min && mn <= mx => {
-            Err("MISMATCH: restored min/max held tighter than hardware bounds")
-        }
-        (Some(_), Some(mx)) if mx > want_max => Err("MISMATCH: max above intended value"),
-        (Some(mn), Some(_)) if mn < want_min => Err("MISMATCH: min below intended value"),
-        (None, _) | (_, None) => Err("FAILED: read-back unreadable"),
-        _ => Err("MISMATCH"),
-    };
-    (rmin, rmax, verdict)
-}
-
-/// Best-effort MediaTek PPM & cpudvfs limits when those procfs nodes exist.
 fn apply_mtk_hints(c: &Cluster, min_khz: u64, max_khz: u64, restoring: bool) {
-    let dbg = Path::new(MTK_DEBUG_PATH);
+    let p_dbg = zs!("/proc/cpudvfs/cpufreq_debug");
+    let dbg = Path::new(p_dbg.as_str());
     if dbg.exists() {
         if let Some(pid) = c.policy_id {
-            let _ = write_raw(dbg, &format!("{pid} {min_khz} {max_khz}\n"));
+            let line = format!("{pid} {min_khz} {max_khz}\n");
+            let _ = write_raw(dbg, &line);
         }
     }
-    let ppm_min = Path::new(MTK_PPM_MIN);
-    let ppm_max = Path::new(MTK_PPM_MAX);
+    let p_min = zs!("/proc/ppm/policy/hard_userlimit_min_cpu_freq");
+    let p_max = zs!("/proc/ppm/policy/hard_userlimit_max_cpu_freq");
+    let ppm_min = Path::new(p_min.as_str());
+    let ppm_max = Path::new(p_max.as_str());
     if ppm_min.exists() && ppm_max.exists() {
+        let s_min = format!("{} {min_khz}\n", c.index);
+        let s_max = format!("{} {max_khz}\n", c.index);
         if restoring {
-            let _ = write_raw(ppm_max, &format!("{} {max_khz}\n", c.index));
-            let _ = write_raw(ppm_min, &format!("{} {min_khz}\n", c.index));
+            let _ = write_raw(ppm_max, &s_max);
+            let _ = write_raw(ppm_min, &s_min);
         } else {
-            let _ = write_raw(ppm_min, &format!("{} {min_khz}\n", c.index));
-            let _ = write_raw(ppm_max, &format!("{} {max_khz}\n", c.index));
+            let _ = write_raw(ppm_min, &s_min);
+            let _ = write_raw(ppm_max, &s_max);
         }
     }
 }
-
-// ───────────────────────────── screen / settings ─────────────────────────────
 
 fn discover_backlight(cfg: &Config) -> Option<PathBuf> {
     if let Some(p) = &cfg.backlight_override {
         return Some(p.clone());
     }
-    for c in BACKLIGHT_CANDIDATES {
-        let p = PathBuf::from(c);
-        if p.exists() {
-            return Some(p);
-        }
+    let c0 = zs!("/sys/devices/platform/soc/5e00000.qcom,mdss_mdp/backlight/panel0-backlight/brightness");
+    if Path::new(c0.as_str()).exists() {
+        return Some(PathBuf::from(c0.as_str()));
     }
-    let mut found: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
-        .map(|rd| rd.flatten().map(|e| e.path().join("brightness")).filter(|p| p.exists()).collect())
+    let c1 = zs!("/sys/class/leds/lcd-backlight/brightness");
+    if Path::new(c1.as_str()).exists() {
+        return Some(PathBuf::from(c1.as_str()));
+    }
+    let c2 = zs!("/sys/class/backlight/panel0-backlight/brightness");
+    if Path::new(c2.as_str()).exists() {
+        return Some(PathBuf::from(c2.as_str()));
+    }
+    let bl_dir = zs!("/sys/class/backlight");
+    let f_br = zs!("brightness");
+    let mut found: Vec<PathBuf> = fs::read_dir(bl_dir.as_str())
+        .map(|rd| rd.flatten().map(|e| e.path().join(f_br.as_str())).filter(|p| p.exists()).collect())
         .unwrap_or_default();
     found.sort();
     found.into_iter().next()
 }
 
-/// Some(true/false) when known, None when the state cannot be determined.
 fn read_screen_on(backlight: Option<&Path>) -> Option<bool> {
     if let Some(v) = backlight.and_then(read_u64) {
         return Some(v > 0);
     }
-    let out = Command::new("cmd").args(["deviceidle", "get", "screen"]).output().ok()?;
-    match String::from_utf8_lossy(&out.stdout).trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
+    let p_cmd = zs!("cmd");
+    let a0 = zs!("deviceidle");
+    let a1 = zs!("get");
+    let a2 = zs!("screen");
+    let out = Command::new(p_cmd.as_str())
+        .args([a0.as_str(), a1.as_str(), a2.as_str()])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let t = s.trim();
+    let v_true = zs!("true");
+    let v_false = zs!("false");
+    if t == v_true.as_str() {
+        Some(true)
+    } else if t == v_false.as_str() {
+        Some(false)
+    } else {
+        None
     }
 }
 
-/// Reads a percentage config file clamped to 30..=100 (missing/invalid → 100).
-fn read_percent(path: &Path, label: &str) -> (u32, String) {
-    match read_trim(path) {
-        Err(e) => (100, format!("{label} unreadable ({e}) → 100% (no limit)")),
-        Ok(s) => match s.trim_end_matches('%').trim().parse::<i64>() {
-            Ok(v) => {
-                let c = v.clamp(PERCENT_MIN, PERCENT_MAX);
-                if c != v {
-                    (c as u32, format!("{label}={v} out of range, clamped to {c}%"))
-                } else {
-                    (c as u32, format!("{label}={c}%"))
-                }
-            }
-            Err(_) => (100, format!("{label} '{s}' is not a number → 100% (no limit)")),
-        },
+fn read_auth_percent(cfg: &Config, path: &Path, name: &str) -> u32 {
+    let Some(val) = read_auth_config(&cfg.cfg_key, path, name) else {
+        return 100;
+    };
+    match val.trim_end_matches('%').trim().parse::<i64>() {
+        Ok(v) => clamp_percent(v),
+        Err(_) => 100,
     }
 }
-
-// ───────────────────────────── inotify ─────────────────────────────
 
 struct Inotify {
     fd: c_int,
 }
 
 impl Inotify {
-    fn new() -> io::Result<Self> {
-        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Inotify { fd })
+    fn new() -> Option<Self> {
+        let fd = dyn_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if fd < 0 { None } else { Some(Inotify { fd }) }
     }
 
-    fn add(&self, p: &Path, mask: u32) -> io::Result<()> {
-        let c = CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
-        if unsafe { inotify_add_watch(self.fd, c.as_ptr(), mask) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+    fn add(&self, p: &Path, mask: u32) -> bool {
+        dyn_inotify_add_watch(self.fd, p, mask) >= 0
     }
 
     fn drain(&self) {
         let mut buf = [0u8; 4096];
         loop {
-            let n = unsafe { read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            let n = dyn_read(self.fd, &mut buf);
             if n > 0 {
                 continue;
             }
@@ -710,17 +559,17 @@ impl Inotify {
         }
     }
 
-    fn wait(&self, timeout_ms: c_int) -> io::Result<bool> {
+    fn wait(&self, timeout_ms: c_int) -> Result<bool, ErrorKind> {
         let mut p = PollFd { fd: self.fd, events: POLLIN, revents: 0 };
-        let r = unsafe { poll(&mut p, 1, timeout_ms) };
+        let r = dyn_poll(&mut p, 1, timeout_ms);
         if r < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error().kind());
         }
         if r == 0 {
             return Ok(false);
         }
         if p.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-            return Err(io::Error::new(ErrorKind::Other, "poll error on inotify fd"));
+            return Err(ErrorKind::Other);
         }
         Ok(p.revents & POLLIN != 0)
     }
@@ -728,18 +577,13 @@ impl Inotify {
 
 impl Drop for Inotify {
     fn drop(&mut self) {
-        unsafe { close(self.fd) };
+        dyn_close(self.fd);
     }
 }
 
-// ───────────────────────────── controller ─────────────────────────────
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Desired {
-    /// Restore every cluster to its own cpuinfo_min_freq and cpuinfo_max_freq.
     Unlimited,
-    /// Limit every cluster to `pct`% of its own cpuinfo_max_freq.
-    /// `idle` is true when triggered by screen-off standby mode.
     Limited { pct: u32, idle: bool },
 }
 
@@ -750,22 +594,20 @@ struct State {
     default_swappiness: u64,
     idle_tweaks_active: bool,
     clusters: Vec<Cluster>,
-    topo_sig: String,
+    topo_sig: u64,
     online_raw: Option<String>,
     online: Option<BTreeSet<u32>>,
     applied: Option<Desired>,
     applied_ok: bool,
     limits: Vec<u64>,
-    last_power_note: String,
-    last_screen: Option<Option<bool>>,
-    last_mode: Option<bool>,
 }
 
 impl State {
     fn new(cfg: Config) -> Self {
         let backlight = discover_backlight(&cfg);
         let default_swappiness = if cfg.sys_tweaks {
-            read_u64(Path::new(SWAPPINESS_PATH)).unwrap_or(100)
+            let p_swap = zs!("/proc/sys/vm/swappiness");
+            read_u64(Path::new(p_swap.as_str())).unwrap_or(100)
         } else {
             100
         };
@@ -776,207 +618,138 @@ impl State {
             default_swappiness,
             idle_tweaks_active: false,
             clusters: Vec::new(),
-            topo_sig: String::new(),
+            topo_sig: 0,
             online_raw: None,
             online: None,
             applied: None,
             applied_ok: false,
             limits: Vec::new(),
-            last_power_note: String::new(),
-            last_screen: None,
-            last_mode: None,
         }
     }
 
     fn refresh_online(&mut self) {
-        self.online_raw = read_trim(&self.cfg.cpu_root.join("online")).ok();
+        let f_on = zs!("online");
+        self.online_raw = read_trim(&self.cfg.cpu_root.join(f_on.as_str())).ok();
         self.online = self.online_raw.as_deref().map(parse_cpu_list).filter(|s| !s.is_empty());
     }
 
     fn redetect(&mut self) {
         self.refresh_online();
         let d = detect(&self.cfg.cpu_root);
-        if d.signature != self.topo_sig {
-            self.topo_sig = d.signature;
-            log!(
-                "topology: {} cluster(s) under {} (online cpus: {})",
-                d.clusters.len(),
-                self.cfg.cpu_root.display(),
-                self.online_raw.as_deref().unwrap_or("unknown, assuming all")
-            );
-            for n in &d.notes {
-                log!("  note: {n}");
-            }
-            for c in &d.clusters {
-                let steps_str = if c.steps.is_empty() {
-                    "missing (kernel snaps target_freq)".to_string()
-                } else {
-                    format!("{:?}", c.steps)
-                };
-                log!(
-                    "  cluster{} [{}] cores={} hw_min={}kHz hw_max={}kHz steps={} info={}",
-                    c.index,
-                    c.role.label(),
-                    fmt_cpus(&c.cores),
-                    c.hw_min,
-                    c.hw_max,
-                    steps_str,
-                    c.info_dir.display()
-                );
-            }
-            if d.clusters.is_empty() {
-                log!("  no usable cpufreq cluster found — will retry periodically");
-            }
+        if d.sig_hash != self.topo_sig {
+            self.topo_sig = d.sig_hash;
+            emit_code(0x10, d.clusters.len() as u64);
         }
         self.clusters = d.clusters;
     }
 
     fn desired(&mut self) -> Desired {
         let screen = read_screen_on(self.backlight.as_deref());
-        if self.last_screen != Some(screen) {
-            self.last_screen = Some(screen);
-            match screen {
-                Some(true) => log!("screen ON"),
-                Some(false) => log!("screen OFF"),
-                None => log!("screen state unknown — treating as ON (no idle limiting)"),
-            }
+        let n_mode = zs!("mode.txt");
+        let v_on = zs!("on");
+        let mode_on = read_auth_config(&self.cfg.cfg_key, &self.cfg.mode_file, n_mode.as_str())
+            .map(|s| s == v_on.as_str())
+            .unwrap_or(false);
+        let n_power = zs!("power.txt");
+        let standby_pct = read_auth_percent(&self.cfg, &self.cfg.power_file, n_power.as_str());
+        let has_screen_on = self.cfg.powersave_file.exists();
+        let screen_on_pct = if has_screen_on {
+            let n_psave = zs!("powersave.txt");
+            read_auth_percent(&self.cfg, &self.cfg.powersave_file, n_psave.as_str())
+        } else {
+            100
+        };
+        let (kind, pct) = decide_cpu_mode(mode_on, screen, standby_pct, screen_on_pct, has_screen_on);
+        match kind {
+            1 => Desired::Limited { pct, idle: true },
+            2 => Desired::Limited { pct, idle: false },
+            _ => Desired::Unlimited,
         }
-        let mode_on = read_trim(&self.cfg.mode_file).map(|s| s == "on").unwrap_or(false);
-        if self.last_mode != Some(mode_on) {
-            self.last_mode = Some(mode_on);
-            log!("mode.txt: {}", if mode_on { "on" } else { "off/missing (limiter disabled)" });
-        }
-        if !mode_on {
-            return Desired::Unlimited;
-        }
-        if screen == Some(false) {
-            let (pct, note) = read_percent(&self.cfg.power_file, "power.txt");
-            if note != self.last_power_note {
-                log!("{note}");
-                self.last_power_note = note;
-            }
-            return Desired::Limited { pct, idle: true };
-        }
-        // Screen ON: restore full hardware min/max unless user explicitly set
-        // a screen-on cap (< 100%) in powersave.txt.
-        if self.cfg.powersave_file.exists() {
-            let (pct, note) = read_percent(&self.cfg.powersave_file, "powersave.txt");
-            if pct < 100 {
-                if note != self.last_power_note {
-                    log!("{note}");
-                    self.last_power_note = note;
-                }
-                return Desired::Limited { pct, idle: false };
-            }
-        }
-        Desired::Unlimited
     }
 
     fn sync_sys_tweaks(&mut self, idle: bool) {
         if !self.cfg.sys_tweaks {
             return;
         }
+        let p_swap = zs!("/proc/sys/vm/swappiness");
+        let p_cmd = zs!("cmd");
+        let a_di = zs!("deviceidle");
         if idle && !self.idle_tweaks_active {
-            let _ = write_value(Path::new(SWAPPINESS_PATH), 10);
-            run_cmd_quiet("cmd", &["deviceidle", "force-inactive"]);
-            run_cmd_quiet("cmd", &["deviceidle", "force-idle"]);
+            let _ = write_value(Path::new(p_swap.as_str()), runtime_const(3));
+            let a_fi = zs!("force-inactive");
+            let a_fl = zs!("force-idle");
+            run_cmd_quiet(p_cmd.as_str(), &[a_di.as_str(), a_fi.as_str()]);
+            run_cmd_quiet(p_cmd.as_str(), &[a_di.as_str(), a_fl.as_str()]);
             self.idle_tweaks_active = true;
         } else if !idle && self.idle_tweaks_active {
-            let _ = write_value(Path::new(SWAPPINESS_PATH), self.default_swappiness);
-            run_cmd_quiet("cmd", &["deviceidle", "unforce"]);
+            let _ = write_value(Path::new(p_swap.as_str()), self.default_swappiness);
+            let a_uf = zs!("unforce");
+            run_cmd_quiet(p_cmd.as_str(), &[a_di.as_str(), a_uf.as_str()]);
             self.idle_tweaks_active = false;
         }
     }
 
-    fn evaluate(&mut self, reason: &str, force: bool) {
+    fn evaluate(&mut self, is_tick: bool, force: bool) {
         if self.clusters.is_empty() {
             return;
         }
         let d = self.desired();
-        let is_tick = reason == "tick";
         if force || self.applied != Some(d) || (is_tick && !self.applied_ok) {
-            self.apply(d, reason);
+            self.apply(d);
         } else if is_tick {
             self.guard(d);
         }
     }
 
-    fn apply(&mut self, d: Desired, reason: &str) {
+    fn apply(&mut self, d: Desired) {
         let restoring = matches!(d, Desired::Unlimited);
         let idle = matches!(d, Desired::Limited { idle: true, .. });
-        match d {
-            Desired::Unlimited => log!("apply ({reason}): restore every cluster to its hardware min/max"),
-            Desired::Limited { pct, idle: true } => {
-                log!("apply ({reason}): standby limit every cluster to {pct}% of its own max")
-            }
-            Desired::Limited { pct, idle: false } => {
-                log!("apply ({reason}): screen-on limit every cluster to {pct}% of its own max")
-            }
-        }
+        let pct = match d {
+            Desired::Unlimited => 100,
+            Desired::Limited { pct, .. } => pct,
+        };
         self.sync_sys_tweaks(idle);
 
         let mut all_ok = true;
         let mut perm_denied = false;
         let mut limits = Vec::with_capacity(self.clusters.len());
+        let f_min = zs!("scaling_min_freq");
+        let f_max = zs!("scaling_max_freq");
+
         for c in &self.clusters {
-            let (target, chosen) = match d {
-                Desired::Unlimited => (c.hw_max, c.hw_max),
-                Desired::Limited { pct, .. } => choose_limit(c, pct),
+            let (_target, chosen) = if restoring {
+                (c.hw_max, c.hw_max)
+            } else {
+                choose_limit(c.hw_min, c.hw_max, &c.steps, pct)
             };
-            let allow_snap = matches!(d, Desired::Limited { pct, .. } if pct < 100) && c.steps.is_empty();
-            match d {
-                Desired::Unlimited => log!(
-                    "  cluster{} [{}] cores={}: restore min={}kHz max={}kHz",
-                    c.index, c.role.label(), fmt_cpus(&c.cores), c.hw_min, c.hw_max
-                ),
-                Desired::Limited { pct, .. } if c.steps.is_empty() && pct < 100 => log!(
-                    "  cluster{} [{}] cores={}: {}% of {}kHz → target {}kHz → write {}kHz (no step table, kernel snaps; min {}kHz)",
-                    c.index, c.role.label(), fmt_cpus(&c.cores), pct, c.hw_max, target, chosen, c.hw_min
-                ),
-                Desired::Limited { pct, .. } => log!(
-                    "  cluster{} [{}] cores={}: {}% of {}kHz → target {}kHz → step {}kHz (min {}kHz)",
-                    c.index, c.role.label(), fmt_cpus(&c.cores), pct, c.hw_max, target, chosen, c.hw_min
-                ),
-            }
+            let allow_snap = !restoring && pct < 100 && c.steps.is_empty();
             if self.cfg.sys_tweaks {
                 apply_mtk_hints(c, c.hw_min, chosen, restoring);
             }
             let dirs = control_dirs(c, &self.cfg.cpu_root, self.online.as_ref());
             if dirs.is_empty() {
-                log!("    no online core with cpufreq — skipped, re-applied when a core returns");
                 limits.push(chosen);
                 continue;
             }
-            // Respect scaling_min_freq <= scaling_max_freq at all times (avoids EINVAL):
-            //   - Restore (screen on / 100%): max = hw_max first, then min = hw_min.
-            //   - Limit:                      min = hw_min first, then max = chosen.
-            let seq = match d {
-                Desired::Unlimited => [(Knob::Max, c.hw_max), (Knob::Min, c.hw_min)],
-                Desired::Limited { pct, .. } if pct >= 100 => [(Knob::Max, c.hw_max), (Knob::Min, c.hw_min)],
-                Desired::Limited { .. } => [(Knob::Min, c.hw_min), (Knob::Max, chosen)],
-            };
+            let seq = write_order(restoring, pct, c.hw_min, c.hw_max, chosen);
             let mut active_limit = chosen;
             for dir in &dirs {
-                let mut problems: Vec<String> = Vec::new();
                 for (knob, v) in seq {
-                    let snap_this = allow_snap && matches!(knob, Knob::Max);
+                    let snap_this = allow_snap && knob == 1;
                     match write_verified(dir, knob, v, c.hw_min, c.hw_max, snap_this) {
                         Ok(()) => {}
                         Err(WriteErr::PermissionDenied) => {
                             perm_denied = true;
                             all_ok = false;
-                            problems.push(format!("{}: permission denied", knob.file()));
                         }
-                        Err(WriteErr::Missing) => {
-                            problems.push(format!("{}: missing (core went offline?)", knob.file()));
-                        }
-                        Err(WriteErr::Other(e)) => {
+                        Err(WriteErr::Missing) => {}
+                        Err(WriteErr::Other) => {
                             all_ok = false;
-                            problems.push(format!("{}: {e}", knob.file()));
                         }
                     }
                 }
-                let (rmin, rmax, verdict) = verify(dir, c.hw_min, chosen, c.hw_max, allow_snap, restoring);
+                let rmin = read_u64(&dir.join(f_min.as_str()));
+                let rmax = read_u64(&dir.join(f_max.as_str()));
                 if allow_snap {
                     if let Some(mx) = rmax {
                         if mx >= c.hw_min && mx <= c.hw_max {
@@ -984,73 +757,57 @@ impl State {
                         }
                     }
                 }
-                let verdict = match verdict {
-                    Ok(s) => s,
-                    Err(s) => {
-                        all_ok = false;
-                        s.to_string()
-                    }
-                };
-                let extra = if problems.is_empty() { String::new() } else { format!(" [{}]", problems.join("; ")) };
-                log!(
-                    "    {}: scaling_min={}kHz scaling_max={}kHz → {verdict}{extra}",
-                    dir.display(), fmt_opt(rmin), fmt_opt(rmax)
-                );
+                let verdict = judge_verify(rmin, rmax, c.hw_min, chosen, c.hw_max, allow_snap, restoring);
+                if verdict >= 3 {
+                    all_ok = false;
+                }
             }
             limits.push(active_limit);
         }
         if perm_denied {
-            log!("ERROR: permission denied on cpufreq sysfs — batteryhoney-bin must run as root; state NOT guaranteed");
+            emit_code(0xE1, 1);
         }
+        emit_code(0x20, ((pct as u64) << 8) | (if all_ok { 0 } else { 1 }));
         self.applied = Some(d);
         self.applied_ok = all_ok;
         self.limits = limits;
     }
 
-    /// Cheap drift check while limited: re-apply if another service raised scaling_max_freq.
     fn guard(&mut self, d: Desired) {
         if !matches!(d, Desired::Limited { pct, .. } if pct < 100) {
             return;
         }
+        let f_max = zs!("scaling_max_freq");
         let mut drift = false;
         for (c, &lim) in self.clusters.iter().zip(self.limits.iter()) {
             for dir in control_dirs(c, &self.cfg.cpu_root, self.online.as_ref()) {
-                let rmin = read_u64(&dir.join(Knob::Min.file()));
-                let rmax = read_u64(&dir.join(Knob::Max.file()));
-                if let Some(mx) = rmax {
+                if let Some(mx) = read_u64(&dir.join(f_max.as_str())) {
                     if mx > lim {
-                        log!(
-                            "guard: cluster{} {} scaling_min={}kHz scaling_max={}kHz > limit {}kHz (reset by another service)",
-                            c.index, dir.display(), fmt_opt(rmin), mx, lim
-                        );
                         drift = true;
                     }
                 }
             }
         }
         if drift {
-            self.apply(d, "guard");
+            emit_code(0x21, 1);
+            self.apply(d);
         }
     }
 
     fn tick(&mut self) {
-        let raw = read_trim(&self.cfg.cpu_root.join("online")).ok();
+        let f_on = zs!("online");
+        let raw = read_trim(&self.cfg.cpu_root.join(f_on.as_str())).ok();
         if raw != self.online_raw {
-            log!(
-                "hotplug: online cpus {} → {}",
-                self.online_raw.as_deref().unwrap_or("?"),
-                raw.as_deref().unwrap_or("?")
-            );
             self.redetect();
-            self.evaluate("hotplug", true);
+            self.evaluate(false, true);
             return;
         }
         if self.clusters.is_empty() {
             self.redetect();
-            self.evaluate("redetect", true);
+            self.evaluate(false, true);
             return;
         }
-        self.evaluate("tick", false);
+        self.evaluate(true, false);
     }
 
     fn tick_interval(&self) -> Duration {
@@ -1061,6 +818,14 @@ impl State {
         };
         if self.screen_watched { base } else { base.min(self.cfg.screen_poll_interval) }
     }
+
+    fn restore_all(&mut self) {
+        if !self.clusters.is_empty() {
+            self.apply(Desired::Unlimited);
+        } else {
+            self.sync_sys_tweaks(false);
+        }
+    }
 }
 
 fn setup_watches(st: &mut State) -> Option<Inotify> {
@@ -1069,13 +834,7 @@ fn setup_watches(st: &mut State) -> Option<Inotify> {
             let _ = fs::create_dir_all(parent);
         }
     }
-    let ino = match Inotify::new() {
-        Ok(i) => i,
-        Err(e) => {
-            log!("inotify unavailable ({e}) — falling back to periodic checks");
-            return None;
-        }
-    };
+    let ino = Inotify::new()?;
     let dir_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MODIFY;
     let mut dirs: Vec<PathBuf> = [&st.cfg.mode_file, &st.cfg.power_file, &st.cfg.powersave_file]
         .iter()
@@ -1085,64 +844,55 @@ fn setup_watches(st: &mut State) -> Option<Inotify> {
     dirs.dedup();
     let mut any = false;
     for d in &dirs {
-        match ino.add(d, dir_mask) {
-            Ok(()) => {
-                any = true;
-                log!("watching {}", d.display());
-            }
-            Err(e) => log!("cannot watch {} ({e}) — changes picked up on periodic checks", d.display()),
+        if ino.add(d, dir_mask) {
+            any = true;
         }
     }
     st.screen_watched = false;
     if let Some(b) = &st.backlight {
-        match ino.add(b, IN_MODIFY) {
-            Ok(()) => {
-                any = true;
-                st.screen_watched = true;
-                log!("watching backlight {}", b.display());
-            }
-            Err(e) => log!("cannot watch backlight {} ({e}) — polling screen state", b.display()),
+        if ino.add(b, IN_MODIFY) {
+            any = true;
+            st.screen_watched = true;
         }
     }
     if any { Some(ino) } else { None }
 }
 
 fn main() {
-    unsafe {
-        signal(SIGTERM, on_signal);
-        signal(SIGINT, on_signal);
-    }
-    let cfg = Config::from_env();
-    log!("batteryhoney-bin {} starting (cluster-aware limiter)", env!("CARGO_PKG_VERSION"));
-    if unsafe { geteuid() } != 0 {
-        log!("WARNING: not running as root — writes to cpufreq sysfs will most likely be denied");
-    }
-    log!("mode file: {}", cfg.mode_file.display());
-    log!("power file (standby): {} (percent {PERCENT_MIN}..{PERCENT_MAX})", cfg.power_file.display());
-    log!("powersave file (screen-on): {} (percent {PERCENT_MIN}..{PERCENT_MAX}, 100 = unrestricted)", cfg.powersave_file.display());
+    dyn_signal(SIGTERM, on_signal);
+    dyn_signal(SIGINT, on_signal);
+
+    let cfg_key = match startup_gate(BIN_ID_CPU) {
+        Ok(k) => k,
+        Err(rc) => {
+            emit_code(0xF0, rc as u64);
+            std::process::exit(if rc == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+        }
+    };
+
+    let cfg = Config::build(cfg_key);
+    emit_code(0x01, BIN_ID_CPU as u64);
 
     let mut st = State::new(cfg);
-    match &st.backlight {
-        Some(b) => log!("backlight: {}", b.display()),
-        None => log!("backlight: none found — using `cmd deviceidle get screen`"),
-    }
     st.redetect();
     let mut ino = setup_watches(&mut st);
-    st.evaluate("boot", true);
+    st.evaluate(false, true);
     let mut next_tick = Instant::now() + st.tick_interval();
 
     loop {
         if TERMINATE.load(Ordering::SeqCst) {
-            log!("termination signal — restoring hardware limits before exit");
-            if !st.clusters.is_empty() {
-                st.apply(Desired::Unlimited, "shutdown");
-            } else {
-                st.sync_sys_tweaks(false);
-            }
+            st.restore_all();
+            emit_code(0x0F, 0);
             return;
         }
         let now = Instant::now();
         if now >= next_tick {
+            let g = check_periodic_gate();
+            if g != 0 {
+                st.restore_all();
+                emit_code(0xF1, g as u64);
+                std::process::exit(if g == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+            }
             st.tick();
             next_tick = Instant::now() + st.tick_interval();
             continue;
@@ -1154,9 +904,8 @@ fn main() {
         };
         let ms = (wait.as_millis().min(60_000) as c_int) + 1;
         match i.wait(ms) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                log!("inotify failed ({e}) — falling back to periodic checks");
+            Err(ErrorKind::Interrupted) => continue,
+            Err(_) => {
                 ino = None;
                 st.screen_watched = false;
                 next_tick = Instant::now();
@@ -1165,13 +914,19 @@ fn main() {
             Ok(true) => {
                 i.drain();
                 let start = Instant::now();
-                while start.elapsed() < DEBOUNCE_MAX && !TERMINATE.load(Ordering::SeqCst) {
-                    match i.wait(DEBOUNCE_STEP_MS) {
+                while start.elapsed() < Duration::from_millis(600) && !TERMINATE.load(Ordering::SeqCst) {
+                    match i.wait(150) {
                         Ok(true) => i.drain(),
                         _ => break,
                     }
                 }
-                st.evaluate("event", false);
+                let g = check_periodic_gate();
+                if g != 0 {
+                    st.restore_all();
+                    emit_code(0xF1, g as u64);
+                    std::process::exit(if g == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+                }
+                st.evaluate(false, false);
                 next_tick = next_tick.min(Instant::now() + st.tick_interval());
             }
         }

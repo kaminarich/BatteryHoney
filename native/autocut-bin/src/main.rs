@@ -1,92 +1,25 @@
-//! autocut-bin — automatic charging cut-off daemon for BatteryHoney 8.1+.
-//!
-//! Reversed from BatteryHoney 8.0's C++ autocut-bin and rewritten in Rust:
-//! * Reads target percentage from /data/local/tmp/BatteryHoney/txt/autocut.txt (0 = off, 10..=100).
-//! * Scans safe power_supply / charger / MTK sysfs control nodes, caches the
-//!   first verified working node in working_path.txt, and verifies cut-off via
-//!   battery/status ("Not charging" / "Discharging") or battery/current_now.
-//! * Uses inotify + poll (no busy loops) and restores charging cleanly on SIGTERM/SIGINT.
-
-use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::raw::{c_char, c_int, c_short, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::io::Write;
+use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-#[cfg(target_os = "android")]
-type NfdsT = u32;
-#[cfg(not(target_os = "android"))]
-type NfdsT = std::os::raw::c_ulong;
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: c_short,
-    revents: c_short,
-}
-
-extern "C" {
-    fn inotify_init1(flags: c_int) -> c_int;
-    fn inotify_add_watch(fd: c_int, path: *const c_char, mask: u32) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    fn close(fd: c_int) -> c_int;
-    fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: c_int) -> c_int;
-    fn chmod(path: *const c_char, mode: u32) -> c_int;
-    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-}
-
-const IN_NONBLOCK: c_int = 0o4000;
-const IN_CLOEXEC: c_int = 0o2000000;
-const IN_MODIFY: u32 = 0x0000_0002;
-const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-const IN_MOVED_TO: u32 = 0x0000_0080;
-const POLLIN: c_short = 0x001;
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
+use bh_link::{
+    check_periodic_gate, chmod_path, classify_charge_path, decide_autocut, dyn_close,
+    dyn_inotify_add_watch, dyn_inotify_init1, dyn_poll, dyn_read, dyn_signal, emit_code,
+    is_current_stopped, read_auth_config, runtime_const, startup_gate, zs, PollFd,
+    BIN_ID_AUTOCUT, EXIT_REGION_LOCKED, EXIT_SECURITY_REFUSED, IN_CLOEXEC, IN_CLOSE_WRITE,
+    IN_MODIFY, IN_MOVED_TO, IN_NONBLOCK, POLLIN, SIGINT, SIGTERM,
+};
+use zeroize::Zeroize;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
 extern "C" fn on_signal(_sig: c_int) {
     RUNNING.store(false, Ordering::SeqCst);
 }
-
-macro_rules! log {
-    ($($arg:tt)*) => {{
-        let _ = writeln!(io::stdout().lock(), "[autocut] {}", format_args!($($arg)*));
-    }};
-}
-
-const BASE_DIRS: [&str; 7] = [
-    "/sys/class/power_supply/battery",
-    "/sys/class/power_supply/main",
-    "/sys/class/power_supply/usb",
-    "/sys/class/power_supply/ac",
-    "/sys/devices/platform/charger",
-    "/sys/devices/platform/mtk-pmic",
-    "/sys/devices/platform/11f01000.i2c/i2c-5/5-0034/11f01000.i2c:mt6375@34:mtk-gauge/power_supply/battery",
-];
-
-const NODE_NAMES: [&str; 13] = [
-    "charging_enabled",
-    "battery_charging_enabled",
-    "input_suspend",
-    "charge_disable",
-    "charger_disable",
-    "constant_charge_current_max",
-    "step_charging_enabled",
-    "mains_charge_core",
-    "enable_charger",
-    "tran_custom_disable_charger",
-    "tran_telecom_disable_charger",
-    "tran_aichg_disable_charger",
-    "bypass_charger",
-];
-
-const MTK_CURRENT_CMD: &str = "/proc/mtk_battery_cmd/current_cmd";
 
 fn read_trim(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
@@ -96,17 +29,11 @@ fn read_u32(p: &Path) -> u32 {
     read_trim(p).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)
 }
 
-fn chmod_path(p: &Path, mode: u32) {
-    if let Ok(c) = CString::new(p.as_os_str().as_bytes()) {
-        unsafe { chmod(c.as_ptr(), mode) };
-    }
-}
-
 fn write_node(path: &Path, value: &str, final_mode: u32) -> bool {
     if !path.exists() {
         return false;
     }
-    chmod_path(path, 0o644);
+    chmod_path(path, runtime_const(0) as u32);
     let ok = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -119,48 +46,71 @@ fn write_node(path: &Path, value: &str, final_mode: u32) -> bool {
     ok
 }
 
-fn unsafe_node(path: &str) -> bool {
-    path.contains("battery/suspend")
-        || path.contains("gauge")
-        || path.contains("temp")
-        || path.contains("status")
-        || path.contains("current_now")
-        || path.contains("voltage")
-        || path.contains("current_avg")
-        || path.contains("capacity")
-}
-
-fn inverted(path: &str) -> bool {
-    path.contains("disable") || path.contains("suspend") || path.contains("bypass") || path.contains("tran_")
-}
-
 fn scan_charge_nodes() -> Vec<PathBuf> {
+    let bases = [
+        zs!("/sys/class/power_supply/battery"),
+        zs!("/sys/class/power_supply/main"),
+        zs!("/sys/class/power_supply/usb"),
+        zs!("/sys/class/power_supply/ac"),
+        zs!("/sys/devices/platform/charger"),
+        zs!("/sys/devices/platform/mtk-pmic"),
+        zs!("/sys/devices/platform/11f01000.i2c/i2c-5/5-0034/11f01000.i2c:mt6375@34:mtk-gauge/power_supply/battery"),
+    ];
+    let names = [
+        zs!("charging_enabled"),
+        zs!("battery_charging_enabled"),
+        zs!("input_suspend"),
+        zs!("charge_disable"),
+        zs!("charger_disable"),
+        zs!("constant_charge_current_max"),
+        zs!("step_charging_enabled"),
+        zs!("mains_charge_core"),
+        zs!("enable_charger"),
+        zs!("tran_custom_disable_charger"),
+        zs!("tran_telecom_disable_charger"),
+        zs!("tran_aichg_disable_charger"),
+        zs!("bypass_charger"),
+    ];
     let mut nodes = Vec::new();
-    for base in BASE_DIRS {
-        for name in NODE_NAMES {
-            let full = format!("{base}/{name}");
-            if !unsafe_node(&full) && Path::new(&full).exists() {
+    for base in &bases {
+        for name in &names {
+            let mut full = String::with_capacity(base.len() + 1 + name.len());
+            full.push_str(base.as_str());
+            full.push('/');
+            full.push_str(name.as_str());
+            let flags = classify_charge_path(&full);
+            if (flags & 1) == 0 && Path::new(&full).exists() {
                 nodes.push(PathBuf::from(full));
             }
         }
     }
-    let mtk = Path::new(MTK_CURRENT_CMD);
-    if mtk.exists() {
-        nodes.push(mtk.to_path_buf());
+    let mtk = zs!("/proc/mtk_battery_cmd/current_cmd");
+    if Path::new(mtk.as_str()).exists() {
+        nodes.push(PathBuf::from(mtk.as_str()));
     }
     nodes
 }
 
 fn write_single_node(path: &Path, enabled: bool) {
     let s = path.to_string_lossy();
-    let mode = if enabled { 0o644 } else { 0o444 };
-    if s == MTK_CURRENT_CMD {
-        write_node(path, if enabled { "0 0\n" } else { "1 0\n" }, mode);
-    } else if s.contains("constant_charge_current_max") {
-        write_node(path, if enabled { "3000000\n" } else { "0\n" }, mode);
+    let mode = if enabled { runtime_const(0) } else { runtime_const(1) } as u32;
+    let flags = classify_charge_path(&s);
+    if (flags & 4) != 0 {
+        let v = if enabled { zs!("0 0\n") } else { zs!("1 0\n") };
+        write_node(path, v.as_str(), mode);
+    } else if (flags & 8) != 0 {
+        if enabled {
+            let mut v = runtime_const(2).to_string();
+            v.push('\n');
+            write_node(path, &v, mode);
+        } else {
+            let v = zs!("0\n");
+            write_node(path, v.as_str(), mode);
+        }
     } else {
-        let val = if enabled ^ inverted(&s) { "1\n" } else { "0\n" };
-        write_node(path, val, mode);
+        let inv = (flags & 2) != 0;
+        let v = if enabled ^ inv { zs!("1\n") } else { zs!("0\n") };
+        write_node(path, v.as_str(), mode);
     }
 }
 
@@ -171,19 +121,21 @@ fn set_charging(nodes: &[PathBuf], enabled: bool) {
 }
 
 fn charging_stopped(battery_dir: &Path) -> bool {
-    if let Some(status) = read_trim(&battery_dir.join("status")) {
-        if status == "Not charging" || status == "Discharging" {
+    let f_st = zs!("status");
+    if let Some(status) = read_trim(&battery_dir.join(f_st.as_str())) {
+        let s1 = zs!("Not charging");
+        let s2 = zs!("Discharging");
+        if status == s1.as_str() || status == s2.as_str() {
             return true;
         }
     }
-    let cur_path = battery_dir.join("current_now");
+    let f_cur = zs!("current_now");
+    let cur_path = battery_dir.join(f_cur.as_str());
     if cur_path.exists() {
         if let Some(raw) = read_trim(&cur_path) {
             let trimmed = raw.strip_prefix('-').unwrap_or(&raw);
             if let Ok(v) = trimmed.parse::<i64>() {
-                // On many Android kernels current_now is in uA (>150mA when actively charging)
-                // or negative when discharging; match v8.0 check safely.
-                return v < 50_000;
+                return is_current_stopped(v);
             }
         }
     }
@@ -198,7 +150,7 @@ fn cut_charging(nodes: &[PathBuf], working_file: &Path, battery_dir: &Path, cut:
             sleep(Duration::from_secs(2));
             if charging_stopped(battery_dir) {
                 *cut = true;
-                log!("charging cut using cached node {cached}");
+                emit_code(0x31, 1);
                 return;
             }
             write_single_node(p, true);
@@ -213,18 +165,19 @@ fn cut_charging(nodes: &[PathBuf], working_file: &Path, battery_dir: &Path, cut:
         write_single_node(node, false);
         sleep(Duration::from_secs(2));
         if charging_stopped(battery_dir) {
-            let s = node.to_string_lossy();
-            let _ = fs::write(working_file, format!("{s}\n"));
-            chmod_path(working_file, 0o666);
+            let mut s = node.to_string_lossy().into_owned();
+            s.push('\n');
+            let _ = fs::write(working_file, s.as_bytes());
+            chmod_path(working_file, runtime_const(0) as u32);
             *cut = true;
-            log!("charging cut verified on node {s}");
+            emit_code(0x31, 2);
             return;
         }
         write_single_node(node, true);
     }
     set_charging(nodes, false);
     *cut = true;
-    log!("applied fallback charging cut across {} node(s)", nodes.len());
+    emit_code(0x31, nodes.len() as u64);
 }
 
 fn restore_charging(nodes: &[PathBuf], working_file: &Path) {
@@ -235,7 +188,7 @@ fn restore_charging(nodes: &[PathBuf], working_file: &Path) {
     }
     set_charging(nodes, true);
     let _ = fs::remove_file(working_file);
-    log!("charging restored");
+    emit_code(0x32, 0);
 }
 
 struct Watcher {
@@ -244,26 +197,24 @@ struct Watcher {
 
 impl Watcher {
     fn new(dir: &Path) -> Option<Self> {
-        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        let fd = dyn_inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if fd < 0 {
             return None;
         }
-        if let Ok(c) = CString::new(dir.as_os_str().as_bytes()) {
-            let mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO;
-            if unsafe { inotify_add_watch(fd, c.as_ptr(), mask) } >= 0 {
-                return Some(Watcher { fd });
-            }
+        let mask = IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO;
+        if dyn_inotify_add_watch(fd, dir, mask) >= 0 {
+            return Some(Watcher { fd });
         }
-        unsafe { close(fd) };
+        dyn_close(fd);
         None
     }
 
     fn wait(&self, timeout_ms: c_int) {
         let mut p = PollFd { fd: self.fd, events: POLLIN, revents: 0 };
-        let r = unsafe { poll(&mut p, 1, timeout_ms) };
+        let r = dyn_poll(&mut p, 1, timeout_ms);
         if r > 0 && (p.revents & POLLIN) != 0 {
             let mut buf = [0u8; 4096];
-            while unsafe { read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) } > 0 {}
+            while dyn_read(self.fd, &mut buf) > 0 {}
             sleep(Duration::from_millis(100));
         }
     }
@@ -271,54 +222,71 @@ impl Watcher {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        unsafe { close(self.fd) };
+        dyn_close(self.fd);
     }
 }
 
 fn main() {
-    unsafe {
-        signal(SIGTERM, on_signal);
-        signal(SIGINT, on_signal);
-    }
-    let txt_dir = std::env::var_os("BH_TXT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/BatteryHoney/txt"));
-    let battery_dir = std::env::var_os("BH_BATTERY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/sys/class/power_supply/battery"));
+    dyn_signal(SIGTERM, on_signal);
+    dyn_signal(SIGINT, on_signal);
+
+    let mut cfg_key = match startup_gate(BIN_ID_AUTOCUT) {
+        Ok(k) => k,
+        Err(rc) => {
+            emit_code(0xF0, rc as u64);
+            std::process::exit(if rc == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+        }
+    };
+
+    let def_txt = zs!("/data/local/tmp/BatteryHoney/txt");
+    let def_bat = zs!("/sys/class/power_supply/battery");
+    #[cfg(feature = "test_harness")]
+    let (txt_dir, battery_dir) = (
+        std::env::var_os("BH_TXT_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(def_txt.as_str())),
+        std::env::var_os("BH_BATTERY_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(def_bat.as_str())),
+    );
+    #[cfg(not(feature = "test_harness"))]
+    let (txt_dir, battery_dir) = (PathBuf::from(def_txt.as_str()), PathBuf::from(def_bat.as_str()));
 
     let _ = fs::create_dir_all(&txt_dir);
-    let config_file = txt_dir.join("autocut.txt");
-    let working_file = txt_dir.join("working_path.txt");
-    let capacity_file = battery_dir.join("capacity");
+    let n_cfg = zs!("autocut.txt");
+    let n_work = zs!("working_path.txt");
+    let n_cap = zs!("capacity");
+    let config_file = txt_dir.join(n_cfg.as_str());
+    let working_file = txt_dir.join(n_work.as_str());
+    let capacity_file = battery_dir.join(n_cap.as_str());
 
     let nodes = scan_charge_nodes();
-    log!("autocut-bin {} starting ({} candidate charging nodes)", env!("CARGO_PKG_VERSION"), nodes.len());
+    emit_code(0x01, BIN_ID_AUTOCUT as u64);
     let watcher = Watcher::new(&txt_dir);
     let mut cut = false;
 
     while RUNNING.load(Ordering::SeqCst) {
-        let target = read_u32(&config_file).min(100);
-        let capacity = read_u32(&capacity_file);
-
-        let wait_ms = if target == 0 {
+        let g = check_periodic_gate();
+        if g != 0 {
             if cut {
                 restore_charging(&nodes, &working_file);
-                cut = false;
             }
-            10_000
-        } else if capacity >= target {
-            if !cut {
-                cut_charging(&nodes, &working_file, &battery_dir, &mut cut);
-            }
-            3_000
-        } else {
-            if capacity > 0 && cut {
+            cfg_key.zeroize();
+            emit_code(0xF1, g as u64);
+            std::process::exit(if g == 1 { EXIT_REGION_LOCKED } else { EXIT_SECURITY_REFUSED });
+        }
+
+        let target = read_auth_config(&cfg_key, &config_file, n_cfg.as_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(100);
+        let capacity = read_u32(&capacity_file);
+
+        let (action, wait_ms) = decide_autocut(target, capacity, cut);
+        match action {
+            1 => cut_charging(&nodes, &working_file, &battery_dir, &mut cut),
+            2 => {
                 restore_charging(&nodes, &working_file);
                 cut = false;
             }
-            if cut { 3_000 } else { 10_000 }
-        };
+            _ => {}
+        }
 
         if let Some(w) = &watcher {
             w.wait(wait_ms);
@@ -330,5 +298,6 @@ fn main() {
     if cut {
         restore_charging(&nodes, &working_file);
     }
-    log!("autocut-bin stopped cleanly");
+    cfg_key.zeroize();
+    emit_code(0x0F, 0);
 }

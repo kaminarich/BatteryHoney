@@ -2,3 +2,11 @@
 name = "autocut-bin"
 version = "8.1.0"
 edition = "2021"
+
+[features]
+default = []
+test_harness = ["bh-link/test_harness"]
+
+[dependencies]
+bh-link = { path = "../bh-link" }
+zeroize = { version = "=1.8.1", default-features = false }

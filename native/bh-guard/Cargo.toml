@@ -1,0 +1,14 @@
+[package]
+name = "bh-guard"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bhguard"
+crate-type = ["cdylib"]
+
+[dependencies]
+bh-hash = { path = "../bh-hash" }
+jni-sys = "=0.3.0"
+obfstr = "=0.4.6"
+zeroize = { version = "=1.8.1", default-features = false }

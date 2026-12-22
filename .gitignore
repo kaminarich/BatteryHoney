@@ -4,6 +4,8 @@ local.properties
 app/build/
 build/
 native/target/
+native/bh-core/target/
+**/__pycache__/
 app/src/main/assets/bin/
 *.iml
 .DS_Store

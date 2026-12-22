@@ -36,8 +36,16 @@ class HoneyService : Service() {
 
         startForeground(1, notification)
 
+        // Never start or respawn-loop daemons when region-locked or integrity-failed
+        if (RootUtils.gateStatus(this) != RootUtils.GATE_OK) {
+            RootUtils.stopAllDaemons()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         if (getSharedPreferences("BatteryHoneyPrefs", MODE_PRIVATE).getBoolean("service_on", false)) {
-            RootUtils.startAllDaemons()
+            RootUtils.startAllDaemons(this)
         }
         return START_STICKY
     }

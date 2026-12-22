@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
@@ -20,15 +20,34 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Rust toolchain (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install LLVM 20 toolchain (opt-20, llc-20, llvm-ar-20, llvm-strip-20)
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install -y llvm-20; then
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+            echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+            sudo apt-get install -y llvm-20
+          fi
+          opt-20 --version | head -n 2
+
+      - name: Set up Rust 1.89.0 toolchain (LLVM 20, aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@1.89.0
         with:
           targets: aarch64-linux-android
+
+      - name: Cache Amice LLVM-20 obfuscator plugin (pinned SHA-256)
+        uses: actions/cache@v4
+        with:
+          path: native/target/amice-cache
+          key: amice-v0.1.6-beta.2-llvm20-23865a10
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native -> target
+          workspaces: |
+            native -> target
+            native/bh-core -> target
 
       - name: Install Android NDK 26.1 & SDK 34
         run: |
@@ -49,7 +68,7 @@ jobs:
             echo "SIGNING_KEYSTORE_BASE64 not set; falling back to debug signing."
           fi
 
-      - name: Build Rust daemons & Release APK
+      - name: Build hardened native layer & Release APK
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/26.1.10909125
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
@@ -59,11 +78,23 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleRelease --stacktrace
 
-      - name: Verify embedded arm64 binaries & APK signature
+      - name: Verify hardened APK contents & signature
         run: |
           APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
           echo "Built APK: $APK"
-          unzip -l "$APK" | grep "assets/bin/"
+          unzip -l "$APK" | grep -E "assets/bin/|lib/arm64-v8a/libbhguard\.so"
+          TMP_CHK=$(mktemp -d)
+          unzip -q "$APK" "assets/bin/*" "lib/arm64-v8a/libbhguard.so" -d "$TMP_CHK"
+          for f in "$TMP_CHK"/assets/bin/*; do
+            FT=$(file -b "$f")
+            echo "$(basename "$f"): $FT"
+            if echo "$FT" | grep -qiE "ELF|UPX"; then
+              echo "ERROR: Unencrypted or UPX binary in assets/bin: $f"
+              exit 1
+            fi
+          done
+          test -s "$TMP_CHK/lib/arm64-v8a/libbhguard.so"
+          rm -rf "$TMP_CHK"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$APK"
           mkdir -p dist
           cp "$APK" "dist/BatteryHoney-8.1-Awaken.apk"

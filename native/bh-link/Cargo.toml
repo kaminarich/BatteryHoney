@@ -1,0 +1,13 @@
+[package]
+name = "bh-link"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+test_harness = []
+
+[dependencies]
+bh-hash = { path = "../bh-hash" }
+obfstr = "=0.4.6"
+zeroize = { version = "=1.8.1", default-features = false }

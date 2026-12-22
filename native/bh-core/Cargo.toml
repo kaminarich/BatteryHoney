@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "bh-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = []
+# Host-only integration test hook; never enabled in Android release builds.
+test_harness = []
+
+[dependencies]
+obfstr = "=0.4.6"
+zeroize = { version = "=1.8.1", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "none"
+incremental = false
