@@ -1,6 +1,5 @@
 package battery.honey
 
-import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
@@ -28,7 +27,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -40,7 +38,6 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -60,14 +57,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import battery.honey.ui.theme.BatteryHoneyTheme
+import battery.honey.ui.theme.HoneyShapes
+import battery.honey.ui.theme.HoneySpacing
+import battery.honey.ui.theme.HoneyTypography
+import battery.honey.ui.theme.LocalHoneyTokens
+import battery.honey.ui.theme.PowerProfile
 import kotlin.math.roundToInt
-
-private val PopupPerformance = Color(0xFF3478C7)
-private val PopupCharge = Color(0xFF14866D)
-private val PopupBypass = Color(0xFFE57A26)
 
 class OverlayActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -76,14 +73,18 @@ class OverlayActivity : ComponentActivity() {
         val prefs = getSharedPreferences("BatteryHoneyPrefs", MODE_PRIVATE)
 
         setContent {
-            BatteryHoneyTheme {
+            val activeProfile = remember {
+                PowerProfile.fromKey(prefs.getString("cpu_mode", "Balance"))
+            }
+            BatteryHoneyTheme(profile = activeProfile) {
+                val tokens = LocalHoneyTokens.current
                 var visible by remember { mutableStateOf(false) }
                 LaunchedEffect(Unit) { visible = true }
 
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.45f))
+                        .background(Color.Black.copy(alpha = 0.48f))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -102,15 +103,14 @@ class OverlayActivity : ComponentActivity() {
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null
                                 ) {},
-                            shape = RoundedCornerShape(26.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surface
-                            ),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 10.dp)
+                            shape = HoneyShapes.card,
+                            border = tokens.cardBorder,
+                            colors = CardDefaults.cardColors(containerColor = tokens.surface),
+                            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
                         ) {
                             Column(
                                 modifier = Modifier
-                                    .padding(20.dp)
+                                    .padding(HoneySpacing.md)
                                     .verticalScroll(rememberScrollState())
                             ) {
                                 Row(
@@ -118,40 +118,41 @@ class OverlayActivity : ComponentActivity() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer
+                                        shape = HoneyShapes.control,
+                                        color = tokens.accentContainer
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Bolt,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            tint = tokens.accent,
                                             modifier = Modifier
-                                                .padding(8.dp)
+                                                .padding(HoneySpacing.xs)
                                                 .size(20.dp)
                                         )
                                     }
-                                    Spacer(Modifier.width(12.dp))
+                                    Spacer(Modifier.width(HoneySpacing.sm))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = "Battery Honey",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
+                                            style = HoneyTypography.cardTitle,
+                                            color = tokens.textPrimary,
                                         )
                                         Text(
                                             text = "Quick controls",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            style = HoneyTypography.caption,
+                                            color = tokens.textSecondary
                                         )
                                     }
                                     IconButton(onClick = { finish() }) {
                                         Icon(
                                             imageVector = Icons.Filled.Close,
-                                            contentDescription = "Close"
+                                            contentDescription = "Close",
+                                            tint = tokens.textSecondary,
                                         )
                                     }
                                 }
 
-                                Spacer(Modifier.height(14.dp))
+                                Spacer(Modifier.height(HoneySpacing.md))
                                 QSSettingsList(prefs = prefs)
                             }
                         }
@@ -165,6 +166,7 @@ class OverlayActivity : ComponentActivity() {
 @Composable
 fun QSSettingsList(prefs: SharedPreferences) {
     val context = LocalContext.current
+    val tokens = LocalHoneyTokens.current
     var serviceOn by remember { mutableStateOf(prefs.getBoolean("service_on", false)) }
     var idleOn by remember { mutableStateOf(prefs.getBoolean("idle_on", false)) }
     var cpuPower by remember { mutableFloatStateOf(prefs.getFloat("cpu_power_val", 100f).coerceIn(30f, 100f)) }
@@ -192,12 +194,11 @@ fun QSSettingsList(prefs: SharedPreferences) {
         }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(HoneySpacing.sm)) {
         ControlRow(
             title = "Master service",
             subtitle = if (serviceOn) "Controller is running" else "Enable to unlock controls",
             icon = Icons.Filled.PowerSettingsNew,
-            accent = MaterialTheme.colorScheme.primary,
             checked = serviceOn,
             enabled = true,
             onCheckedChange = { setService(it) }
@@ -207,7 +208,6 @@ fun QSSettingsList(prefs: SharedPreferences) {
             title = "Idle powersave",
             subtitle = "Standby ${standbyPercent.roundToInt()}% cluster cap",
             icon = Icons.Filled.Memory,
-            accent = PopupPerformance,
             checked = idleOn,
             enabled = serviceOn,
             onCheckedChange = { checked ->
@@ -218,7 +218,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
         )
 
         if (idleOn && serviceOn) {
-            Column(modifier = Modifier.padding(horizontal = 6.dp)) {
+            Column(modifier = Modifier.padding(horizontal = HoneySpacing.xs)) {
                 ValueLabel(
                     label = "Standby CPU limit",
                     value = "${standbyPercent.roundToInt()}%"
@@ -235,8 +235,9 @@ fun QSSettingsList(prefs: SharedPreferences) {
                     valueRange = 30f..100f,
                     steps = 13,
                     colors = SliderDefaults.colors(
-                        thumbColor = PopupPerformance,
-                        activeTrackColor = PopupPerformance
+                        thumbColor = tokens.accent,
+                        activeTrackColor = tokens.accent,
+                        inactiveTrackColor = tokens.outlineStrong,
                     )
                 )
 
@@ -256,8 +257,9 @@ fun QSSettingsList(prefs: SharedPreferences) {
                     valueRange = 30f..100f,
                     steps = 6,
                     colors = SliderDefaults.colors(
-                        thumbColor = PopupPerformance,
-                        activeTrackColor = PopupPerformance
+                        thumbColor = tokens.accent,
+                        activeTrackColor = tokens.accent,
+                        inactiveTrackColor = tokens.outlineStrong,
                     )
                 )
             }
@@ -267,7 +269,6 @@ fun QSSettingsList(prefs: SharedPreferences) {
             title = "Auto Cut Charging",
             subtitle = "Stop at ${autoCutVal.roundToInt()}%",
             icon = Icons.Filled.BatteryChargingFull,
-            accent = PopupCharge,
             checked = autoCutOn,
             enabled = serviceOn,
             onCheckedChange = { checked ->
@@ -285,7 +286,7 @@ fun QSSettingsList(prefs: SharedPreferences) {
         )
 
         if (autoCutOn && serviceOn) {
-            Column(modifier = Modifier.padding(horizontal = 6.dp)) {
+            Column(modifier = Modifier.padding(horizontal = HoneySpacing.xs)) {
                 Slider(
                     value = autoCutVal,
                     onValueChange = { autoCutVal = it },
@@ -297,8 +298,9 @@ fun QSSettingsList(prefs: SharedPreferences) {
                     },
                     valueRange = 10f..99f,
                     colors = SliderDefaults.colors(
-                        thumbColor = PopupCharge,
-                        activeTrackColor = PopupCharge
+                        thumbColor = tokens.accent,
+                        activeTrackColor = tokens.accent,
+                        inactiveTrackColor = tokens.outlineStrong,
                     )
                 )
             }
@@ -308,7 +310,6 @@ fun QSSettingsList(prefs: SharedPreferences) {
             title = "Bypass charging",
             subtitle = if (bypassOn) "Direct-power request active" else "Use supported charging bypass",
             icon = Icons.Filled.Bolt,
-            accent = PopupBypass,
             checked = bypassOn,
             enabled = serviceOn,
             onCheckedChange = { checked ->
@@ -332,14 +333,15 @@ private fun ControlRow(
     title: String,
     subtitle: String,
     icon: ImageVector,
-    accent: Color,
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
+    val tokens = LocalHoneyTokens.current
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        shape = HoneyShapes.control,
+        color = tokens.surfaceSubtle,
+        border = tokens.cardBorder,
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.45f)
@@ -347,34 +349,34 @@ private fun ControlRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = HoneySpacing.sm, vertical = HoneySpacing.sm),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Surface(
                 shape = CircleShape,
-                color = accent.copy(alpha = 0.16f),
+                color = tokens.accentContainer,
                 modifier = Modifier.size(38.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = accent,
+                        tint = tokens.accent,
                         modifier = Modifier.size(20.dp)
                     )
                 }
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(HoneySpacing.sm))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                    style = HoneyTypography.label,
+                    color = tokens.textPrimary,
                 )
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    style = HoneyTypography.caption,
+                    color = tokens.textSecondary
                 )
             }
             Switch(
@@ -383,7 +385,10 @@ private fun ControlRow(
                 enabled = enabled,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = Color.White,
-                    checkedTrackColor = accent
+                    checkedTrackColor = tokens.accent,
+                    uncheckedThumbColor = tokens.textMuted,
+                    uncheckedTrackColor = tokens.surface,
+                    uncheckedBorderColor = tokens.outlineStrong,
                 )
             )
         }
@@ -392,6 +397,7 @@ private fun ControlRow(
 
 @Composable
 private fun ValueLabel(label: String, value: String) {
+    val tokens = LocalHoneyTokens.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -399,13 +405,13 @@ private fun ValueLabel(label: String, value: String) {
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            style = HoneyTypography.caption,
+            color = tokens.textSecondary
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Bold
+            style = HoneyTypography.value,
+            color = tokens.onAccentContainer,
         )
     }
 }

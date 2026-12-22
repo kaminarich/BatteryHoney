@@ -17,7 +17,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -28,7 +27,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -41,13 +39,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
@@ -66,7 +64,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -99,11 +96,15 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import battery.honey.ui.theme.BatteryHoneyTheme
+import battery.honey.ui.theme.HoneyShapes
+import battery.honey.ui.theme.HoneySpacing
+import battery.honey.ui.theme.HoneyTypography
+import battery.honey.ui.theme.LocalHoneyTokens
+import battery.honey.ui.theme.PowerProfile
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -115,9 +116,6 @@ import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
-
-private val CardCornerShape = RoundedCornerShape(28.dp)
-private val SectionSpacing = 16.dp
 
 internal data class BatteryTelemetry(
     val capacity: Int = 0,
@@ -133,21 +131,20 @@ internal data class CpuTelemetry(
         get() = if (maxKhz > 0L) ((currentKhz * 100f) / maxKhz).coerceIn(0f, 100f) else 0f
 }
 
-internal data class ProfileVisualTheme(
-    val accent: Color,
-    val gradient: List<Color>,
-)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val prefs = getSharedPreferences("BatteryHoneyPrefs", MODE_PRIVATE)
         setContent {
-            BatteryHoneyTheme {
+            val initialProfile = remember {
+                PowerProfile.fromKey(prefs.getString("cpu_mode", "Balance"))
+            }
+            BatteryHoneyTheme(profile = initialProfile) {
+                val tokens = LocalHoneyTokens.current
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
+                    color = tokens.canvas
                 ) {
                     AppNavigation(context = this, prefs = prefs)
                 }
@@ -195,6 +192,7 @@ fun PermissionScreen(
     context: Context,
     onPermissionsUpdated: () -> Unit,
 ) {
+    val tokens = LocalHoneyTokens.current
     var notifGranted by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -224,56 +222,64 @@ fun PermissionScreen(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .padding(24.dp),
+            .navigationBarsPadding()
+            .padding(HoneySpacing.lg),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Surface(
             shape = CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.size(72.dp)
+            color = tokens.accentContainer,
+            modifier = Modifier.size(64.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Filled.Bolt,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(36.dp)
+                    tint = tokens.accent,
+                    modifier = Modifier.size(32.dp)
                 )
             }
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(HoneySpacing.md))
         Text(
             text = "Welcome to Battery Honey",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
+            style = HoneyTypography.heroTitle,
+            color = tokens.textPrimary,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(HoneySpacing.xs))
         Text(
             text = "To provide background optimization and Quick Settings overlays, we need a couple of permissions.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = HoneyTypography.caption,
+            color = tokens.textSecondary,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(HoneySpacing.lg))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Button(
                 onClick = { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                 enabled = !notifGranted,
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp)
+                shape = HoneyShapes.control,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = tokens.accent,
+                    contentColor = Color.White,
+                )
             ) {
                 Icon(
                     imageVector = if (notifGranted) Icons.Filled.CheckCircle else Icons.Filled.Notifications,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
-                Spacer(Modifier.width(8.dp))
-                Text(if (notifGranted) "Notifications granted" else "Allow notifications")
+                Spacer(Modifier.width(HoneySpacing.xs))
+                Text(
+                    text = if (notifGranted) "Notifications granted" else "Allow notifications",
+                    style = HoneyTypography.label,
+                )
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(HoneySpacing.sm))
         }
 
         Button(
@@ -286,15 +292,22 @@ fun PermissionScreen(
             },
             enabled = !overlayGranted,
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp)
+            shape = HoneyShapes.control,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = tokens.accent,
+                contentColor = Color.White,
+            )
         ) {
             Icon(
                 imageVector = if (overlayGranted) Icons.Filled.CheckCircle else Icons.Filled.Tune,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp)
             )
-            Spacer(Modifier.width(8.dp))
-            Text(if (overlayGranted) "Overlay permission granted" else "Allow Quick Settings overlay")
+            Spacer(Modifier.width(HoneySpacing.xs))
+            Text(
+                text = if (overlayGranted) "Overlay permission granted" else "Allow Quick Settings overlay",
+                style = HoneyTypography.label,
+            )
         }
     }
 }
@@ -309,39 +322,6 @@ private fun profileForPercent(percent: Int): String = when {
     percent <= 35 -> "Powersave"
     percent >= 70 -> "Responsive"
     else -> "Balance"
-}
-
-private fun profileVisualTheme(profile: String): ProfileVisualTheme = when (profile) {
-    "Powersave" -> ProfileVisualTheme(
-        accent = Color(0xFF20C878),
-        gradient = listOf(
-            Color(0xFF0B7D45),
-            Color(0xFF20C878),
-            Color(0xFF7DFFB2),
-            Color(0xFF00A85A),
-            Color(0xFF0B7D45)
-        )
-    )
-    "Responsive" -> ProfileVisualTheme(
-        accent = Color(0xFFFF5A36),
-        gradient = listOf(
-            Color(0xFFFF1744),
-            Color(0xFFFF6D00),
-            Color(0xFFFFB300),
-            Color(0xFFFF3D00),
-            Color(0xFFFF1744)
-        )
-    )
-    else -> ProfileVisualTheme(
-        accent = Color(0xFF3C8DFF),
-        gradient = listOf(
-            Color(0xFF1557D6),
-            Color(0xFF3C8DFF),
-            Color(0xFF57D3FF),
-            Color(0xFF006BFF),
-            Color(0xFF1557D6)
-        )
-    )
 }
 
 @Composable
@@ -373,12 +353,7 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
     var batteryTelemetry by remember { mutableStateOf(BatteryTelemetry()) }
     var cpuTelemetry by remember { mutableStateOf(CpuTelemetry()) }
 
-    val theme = profileVisualTheme(selectedProfile)
-    val profileAccent by animateColorAsState(
-        targetValue = theme.accent,
-        animationSpec = tween(durationMillis = 320),
-        label = "profileAccent"
-    )
+    val activeProfile = PowerProfile.fromKey(selectedProfile)
 
     val bannerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent()
@@ -437,418 +412,433 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(SectionSpacing)
-    ) {
-        // Banner Header Card
-        Card(
-            shape = CardCornerShape,
-            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(176.dp)
-                .clickable { bannerLauncher.launch("image/*") }
+    BatteryHoneyTheme(profile = activeProfile) {
+        val tokens = LocalHoneyTokens.current
+
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = tokens.canvas
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                val bannerFile = File("${RootUtils.BANNER_PATH}/default.webp")
-                val modelData: Any = if (bannerFile.exists()) {
-                    bannerFile
-                } else {
-                    "file:///android_asset/banner/default.webp"
-                }
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(modelData)
-                        .memoryCachePolicy(CachePolicy.DISABLED)
-                        .diskCachePolicy(CachePolicy.DISABLED)
-                        .setParameter("v", bannerVersion, memoryCacheKey = null)
-                        .crossfade(true)
-                        .build(),
-                    contentDescription = "Banner",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                Box(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = HoneySpacing.md, vertical = HoneySpacing.md)
+            ) {
+                // Hero Banner Card
+                Card(
+                    shape = HoneyShapes.card,
+                    border = tokens.cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
                     modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Black.copy(alpha = 0.25f),
-                                    Color.Black.copy(alpha = 0.72f)
-                                )
-                            )
-                        )
-                )
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
+                        .fillMaxWidth()
+                        .height(176.dp)
+                        .clickable { bannerLauncher.launch("image/*") }
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val statusText = when {
-                            !isServiceOn -> "Service inactive"
-                            daemonOnline -> "Native controller online"
-                            else -> "Controller starting"
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        val bannerFile = File("${RootUtils.BANNER_PATH}/default.webp")
+                        val modelData: Any = if (bannerFile.exists()) {
+                            bannerFile
+                        } else {
+                            "file:///android_asset/banner/default.webp"
                         }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color.Black.copy(alpha = 0.45f),
-                            border = BorderStroke(1.dp, profileAccent.copy(alpha = 0.6f))
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(modelData)
+                                .memoryCachePolicy(CachePolicy.DISABLED)
+                                .diskCachePolicy(CachePolicy.DISABLED)
+                                .setParameter("v", bannerVersion, memoryCacheKey = null)
+                                .crossfade(true)
+                                .build(),
+                            contentDescription = "Banner",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Black.copy(alpha = 0.25f),
+                                            Color.Black.copy(alpha = 0.72f)
+                                        )
+                                    )
+                                )
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(HoneySpacing.md),
+                            verticalArrangement = Arrangement.SpaceBetween
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(if (daemonOnline) profileAccent else Color(0xFF91A0B3))
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = statusText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
+                                val statusText = when {
+                                    !isServiceOn -> "Service inactive"
+                                    daemonOnline -> "Native controller online"
+                                    else -> "Controller starting"
+                                }
+                                Surface(
+                                    shape = HoneyShapes.pill,
+                                    color = Color.Black.copy(alpha = 0.48f),
+                                    border = BorderStroke(1.dp, tokens.accentBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(
+                                            horizontal = HoneySpacing.sm,
+                                            vertical = HoneySpacing.xxs + 2.dp
+                                        ),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(if (daemonOnline) tokens.accent else tokens.neutralDot)
+                                        )
+                                        Spacer(Modifier.width(HoneySpacing.xs))
+                                        Text(
+                                            text = statusText,
+                                            style = HoneyTypography.caption.copy(fontWeight = FontWeight.Medium),
+                                            color = Color.White,
+                                        )
+                                    }
+                                }
 
-                        Surface(
-                            shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.38f),
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Filled.Wallpaper,
-                                    contentDescription = "Change banner",
-                                    tint = Color.White.copy(alpha = 0.9f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Column {
-                        Text(
-                            text = "Battery Honey",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "v8.1 Awaken · Cluster-aware CPU & charging engine",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.82f)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Live Battery & CPU Telemetry Gauges
-        GaugeCluster(
-            battery = batteryTelemetry,
-            cpu = cpuTelemetry,
-            accent = profileAccent,
-            gradient = theme.gradient
-        )
-
-        // Master Service Toggle
-        ToggleCard(
-            title = "Master service",
-            subtitle = if (isServiceOn) "System controls are available" else "Enable to unlock optimization controls",
-            icon = Icons.Filled.PowerSettingsNew,
-            accent = profileAccent,
-            checked = isServiceOn,
-            onCheckedChange = { setServiceEnabled(it) }
-        )
-
-        SectionLabel(text = "SERVICE", accent = profileAccent)
-
-        // Device Optimization Card
-        ToggleCard(
-            title = "Device optimization",
-            subtitle = "Cluster-aware CPU & standby limiter",
-            icon = Icons.Filled.Memory,
-            accent = profileAccent,
-            checked = isIdleOn,
-            enabled = isServiceOn,
-            alwaysShowContent = true,
-            onCheckedChange = { checked ->
-                isIdleOn = checked
-                prefs.edit().putBoolean("idle_on", checked).apply()
-                scope.launch(Dispatchers.IO) {
-                    RootUtils.writeConfig("mode.txt", if (checked) "on" else "off")
-                }
-            }
-        ) {
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = "STANDBY PROFILE",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                letterSpacing = 1.sp
-            )
-            Spacer(Modifier.height(8.dp))
-
-            val profiles = listOf("Powersave", "Balance", "Responsive")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                for (profile in profiles) {
-                    val isSelected = selectedProfile == profile
-                    val pct = profilePercentValue(profile)
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (isSelected) profileAccent.copy(alpha = 0.18f)
-                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) profileAccent else Color.Transparent
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable(enabled = isServiceOn) {
-                                selectedProfile = profile
-                                standbyPowerValue = pct.toFloat()
-                                prefs.edit()
-                                    .putString("cpu_mode", profile)
-                                    .putFloat("standby_power_val", standbyPowerValue)
-                                    .apply()
-                                scope.launch(Dispatchers.IO) {
-                                    RootUtils.writeConfig("power.txt", pct.toString())
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.38f),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Wallpaper,
+                                            contentDescription = "Change banner",
+                                            tint = Color.White.copy(alpha = 0.9f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
                                 }
                             }
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = profile,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) profileAccent else MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "$pct%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Battery Honey",
+                                    style = HoneyTypography.heroTitle,
+                                    color = Color.White,
+                                )
+                                Text(
+                                    text = "v8.1 Awaken · Cluster-aware CPU & charging engine",
+                                    style = HoneyTypography.caption,
+                                    color = Color.White.copy(alpha = 0.84f)
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            Spacer(Modifier.height(14.dp))
-            SettingValueRow(
-                label = "Standby CPU limit (power.txt)",
-                value = if (standbyPowerValue.roundToInt() >= 100) "Unrestricted" else "${standbyPowerValue.roundToInt()}%",
-                accent = profileAccent
-            )
-            Spacer(Modifier.height(8.dp))
-            GlassSlider(
-                value = standbyPowerValue,
-                onValueChange = { standbyPowerValue = it },
-                onValueChangeFinished = {
-                    val pct = standbyPowerValue.roundToInt().coerceIn(30, 100)
-                    standbyPowerValue = pct.toFloat()
-                    selectedProfile = profileForPercent(pct)
-                    prefs.edit()
-                        .putString("cpu_mode", selectedProfile)
-                        .putFloat("standby_power_val", standbyPowerValue)
-                        .apply()
-                    scope.launch(Dispatchers.IO) {
-                        RootUtils.writeConfig("power.txt", pct.toString())
+                Spacer(Modifier.height(HoneySpacing.sm))
+
+                // Live Battery & CPU Telemetry Gauges
+                GaugeCluster(
+                    battery = batteryTelemetry,
+                    cpu = cpuTelemetry,
+                )
+
+                Spacer(Modifier.height(HoneySpacing.sm))
+
+                // Master Service Toggle
+                ToggleCard(
+                    title = "Master service",
+                    subtitle = if (isServiceOn) "System controls are available" else "Enable to unlock optimization controls",
+                    icon = Icons.Filled.PowerSettingsNew,
+                    checked = isServiceOn,
+                    onCheckedChange = { setServiceEnabled(it) }
+                )
+
+                Spacer(Modifier.height(HoneySpacing.lg))
+                SectionLabel(text = "SERVICE")
+                Spacer(Modifier.height(HoneySpacing.xs))
+
+                // Device Optimization Card
+                ToggleCard(
+                    title = "Device optimization",
+                    subtitle = "Cluster-aware CPU & standby limiter",
+                    icon = Icons.Filled.Memory,
+                    checked = isIdleOn,
+                    enabled = isServiceOn,
+                    alwaysShowContent = true,
+                    onCheckedChange = { checked ->
+                        isIdleOn = checked
+                        prefs.edit().putBoolean("idle_on", checked).apply()
+                        scope.launch(Dispatchers.IO) {
+                            RootUtils.writeConfig("mode.txt", if (checked) "on" else "off")
+                        }
                     }
-                },
-                valueRange = 30f..100f,
-                steps = 14,
-                accent = profileAccent,
-                enabled = isServiceOn
-            )
-
-            Spacer(Modifier.height(14.dp))
-            SettingValueRow(
-                label = "Screen-on CPU limit",
-                value = if (cpuPowerValue.roundToInt() >= 100) "Unrestricted" else "${cpuPowerValue.roundToInt()}%",
-                accent = profileAccent
-            )
-            Spacer(Modifier.height(8.dp))
-            GlassSlider(
-                value = cpuPowerValue,
-                onValueChange = { cpuPowerValue = it },
-                onValueChangeFinished = {
-                    val pct = cpuPowerValue.roundToInt().coerceIn(30, 100)
-                    cpuPowerValue = pct.toFloat()
-                    prefs.edit().putFloat("cpu_power_val", cpuPowerValue).apply()
-                    scope.launch(Dispatchers.IO) {
-                        RootUtils.writeConfig("powersave.txt", pct.toString())
-                    }
-                },
-                valueRange = 30f..100f,
-                steps = 7,
-                accent = profileAccent,
-                enabled = isServiceOn
-            )
-        }
-
-        SectionLabel(text = "CHARGING", accent = profileAccent)
-
-        // Charge Limit Card
-        ToggleCard(
-            title = "Charge limit",
-            subtitle = "Stop charging at a target level",
-            icon = Icons.Filled.BatteryChargingFull,
-            accent = profileAccent,
-            checked = isAutoCutOn,
-            enabled = isServiceOn,
-            onCheckedChange = { checked ->
-                isAutoCutOn = checked
-                if (checked && isBypassOn) {
-                    isBypassOn = false
-                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig("bypass.txt", "off") }
-                }
-                prefs.edit()
-                    .putBoolean("autocut_on", isAutoCutOn)
-                    .putBoolean("bypass_on", isBypassOn)
-                    .apply()
-                scope.launch(Dispatchers.IO) {
-                    RootUtils.writeConfig(
-                        "autocut.txt",
-                        if (checked) autoCutValue.roundToInt().toString() else "0"
-                    )
-                }
-            }
-        ) {
-            Spacer(Modifier.height(12.dp))
-            SettingValueRow(
-                label = "Stop charging at",
-                value = "${autoCutValue.roundToInt()}%",
-                accent = profileAccent
-            )
-            Spacer(Modifier.height(8.dp))
-            GlassSlider(
-                value = autoCutValue,
-                onValueChange = { autoCutValue = it },
-                onValueChangeFinished = {
-                    val v = autoCutValue.roundToInt().coerceIn(10, 99)
-                    autoCutValue = v.toFloat()
-                    prefs.edit().putFloat("autocut_val", autoCutValue).apply()
-                    scope.launch(Dispatchers.IO) {
-                        RootUtils.writeConfig("autocut.txt", v.toString())
-                    }
-                },
-                valueRange = 10f..99f,
-                steps = 89,
-                accent = profileAccent,
-                enabled = isServiceOn
-            )
-        }
-
-        // Bypass Charging Card
-        ToggleCard(
-            title = "Bypass charging",
-            subtitle = "Use direct power on supported devices",
-            icon = Icons.Filled.Bolt,
-            accent = profileAccent,
-            checked = isBypassOn,
-            enabled = isServiceOn,
-            onCheckedChange = { checked ->
-                isBypassOn = checked
-                if (checked && isAutoCutOn) {
-                    isAutoCutOn = false
-                    scope.launch(Dispatchers.IO) { RootUtils.writeConfig("autocut.txt", "0") }
-                }
-                prefs.edit()
-                    .putBoolean("bypass_on", isBypassOn)
-                    .putBoolean("autocut_on", isAutoCutOn)
-                    .apply()
-                scope.launch(Dispatchers.IO) {
-                    RootUtils.writeConfig("bypass.txt", if (checked) "on" else "off")
-                }
-            }
-        )
-
-        SectionLabel(text = "SYSTEM", accent = profileAccent)
-
-        DeviceInfoCard(
-            policyCount = cpuTelemetry.policyCount,
-            accent = profileAccent,
-            enabled = isServiceOn
-        )
-
-        // How it works expandable card
-        Card(
-            shape = CardCornerShape,
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { aboutExpanded = !aboutExpanded }
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Info,
-                        contentDescription = null,
-                        tint = profileAccent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.height(HoneySpacing.md))
                     Text(
-                        text = "How it works",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
+                        text = "STANDBY PROFILE",
+                        style = HoneyTypography.sectionLabel,
+                        color = tokens.textMuted,
                     )
-                    Icon(
-                        imageVector = if (aboutExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                        contentDescription = "Expand information",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    Spacer(Modifier.height(HoneySpacing.xs))
+
+                    val profiles = listOf("Powersave", "Balance", "Responsive")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(HoneySpacing.xs)
+                    ) {
+                        for (profile in profiles) {
+                            val isSelected = selectedProfile == profile
+                            val pct = profilePercentValue(profile)
+                            Surface(
+                                shape = HoneyShapes.control,
+                                color = if (isSelected) tokens.accentContainer else tokens.surfaceSubtle,
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) tokens.accentBorder else tokens.outline
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(enabled = isServiceOn) {
+                                        selectedProfile = profile
+                                        standbyPowerValue = pct.toFloat()
+                                        prefs.edit()
+                                            .putString("cpu_mode", profile)
+                                            .putFloat("standby_power_val", standbyPowerValue)
+                                            .apply()
+                                        scope.launch(Dispatchers.IO) {
+                                            RootUtils.writeConfig("power.txt", pct.toString())
+                                        }
+                                    }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(
+                                        vertical = HoneySpacing.xs + 2.dp,
+                                        horizontal = HoneySpacing.xxs
+                                    ),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = profile,
+                                        style = HoneyTypography.label.copy(
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                        ),
+                                        color = if (isSelected) tokens.onAccentContainer else tokens.textPrimary
+                                    )
+                                    Text(
+                                        text = "$pct%",
+                                        style = HoneyTypography.caption,
+                                        color = if (isSelected) tokens.onAccentContainer.copy(alpha = 0.85f) else tokens.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(HoneySpacing.md))
+                    SettingValueRow(
+                        label = "Standby CPU limit (power.txt)",
+                        value = if (standbyPowerValue.roundToInt() >= 100) "Unrestricted" else "${standbyPowerValue.roundToInt()}%",
+                    )
+                    Spacer(Modifier.height(HoneySpacing.xs))
+                    GlassSlider(
+                        value = standbyPowerValue,
+                        onValueChange = { standbyPowerValue = it },
+                        onValueChangeFinished = {
+                            val pct = standbyPowerValue.roundToInt().coerceIn(30, 100)
+                            standbyPowerValue = pct.toFloat()
+                            selectedProfile = profileForPercent(pct)
+                            prefs.edit()
+                                .putString("cpu_mode", selectedProfile)
+                                .putFloat("standby_power_val", standbyPowerValue)
+                                .apply()
+                            scope.launch(Dispatchers.IO) {
+                                RootUtils.writeConfig("power.txt", pct.toString())
+                            }
+                        },
+                        valueRange = 30f..100f,
+                        steps = 14,
+                        enabled = isServiceOn
+                    )
+
+                    Spacer(Modifier.height(HoneySpacing.md))
+                    SettingValueRow(
+                        label = "Screen-on CPU limit",
+                        value = if (cpuPowerValue.roundToInt() >= 100) "Unrestricted" else "${cpuPowerValue.roundToInt()}%",
+                    )
+                    Spacer(Modifier.height(HoneySpacing.xs))
+                    GlassSlider(
+                        value = cpuPowerValue,
+                        onValueChange = { cpuPowerValue = it },
+                        onValueChangeFinished = {
+                            val pct = cpuPowerValue.roundToInt().coerceIn(30, 100)
+                            cpuPowerValue = pct.toFloat()
+                            prefs.edit().putFloat("cpu_power_val", cpuPowerValue).apply()
+                            scope.launch(Dispatchers.IO) {
+                                RootUtils.writeConfig("powersave.txt", pct.toString())
+                            }
+                        },
+                        valueRange = 30f..100f,
+                        steps = 7,
+                        enabled = isServiceOn
                     )
                 }
-                AnimatedVisibility(visible = aboutExpanded) {
-                    Column(
-                        modifier = Modifier.padding(top = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        AboutItem(
-                            title = "Device Optimization",
-                            description = "Detects each CPU cluster dynamically via cpufreq policies, applies exact kHz percentage limits on standby, and restores every cluster to its own hardware bounds when the screen turns on."
-                        )
-                        AboutItem(
-                            title = "Charge limit",
-                            description = "Stops charging at the selected battery level and restores charging below it."
-                        )
-                        AboutItem(
-                            title = "Bypass",
-                            description = "Requests direct-power mode through supported kernel charging nodes."
-                        )
+
+                Spacer(Modifier.height(HoneySpacing.lg))
+                SectionLabel(text = "CHARGING")
+                Spacer(Modifier.height(HoneySpacing.xs))
+
+                // Charge Limit Card
+                ToggleCard(
+                    title = "Charge limit",
+                    subtitle = "Stop charging at a target level",
+                    icon = Icons.Filled.BatteryChargingFull,
+                    checked = isAutoCutOn,
+                    enabled = isServiceOn,
+                    onCheckedChange = { checked ->
+                        isAutoCutOn = checked
+                        if (checked && isBypassOn) {
+                            isBypassOn = false
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig("bypass.txt", "off") }
+                        }
+                        prefs.edit()
+                            .putBoolean("autocut_on", isAutoCutOn)
+                            .putBoolean("bypass_on", isBypassOn)
+                            .apply()
+                        scope.launch(Dispatchers.IO) {
+                            RootUtils.writeConfig(
+                                "autocut.txt",
+                                if (checked) autoCutValue.roundToInt().toString() else "0"
+                            )
+                        }
+                    }
+                ) {
+                    Spacer(Modifier.height(HoneySpacing.md))
+                    SettingValueRow(
+                        label = "Stop charging at",
+                        value = "${autoCutValue.roundToInt()}%",
+                    )
+                    Spacer(Modifier.height(HoneySpacing.xs))
+                    GlassSlider(
+                        value = autoCutValue,
+                        onValueChange = { autoCutValue = it },
+                        onValueChangeFinished = {
+                            val v = autoCutValue.roundToInt().coerceIn(10, 99)
+                            autoCutValue = v.toFloat()
+                            prefs.edit().putFloat("autocut_val", autoCutValue).apply()
+                            scope.launch(Dispatchers.IO) {
+                                RootUtils.writeConfig("autocut.txt", v.toString())
+                            }
+                        },
+                        valueRange = 10f..99f,
+                        steps = 89,
+                        enabled = isServiceOn
+                    )
+                }
+
+                Spacer(Modifier.height(HoneySpacing.sm))
+
+                // Bypass Charging Card
+                ToggleCard(
+                    title = "Bypass charging",
+                    subtitle = "Use direct power on supported devices",
+                    icon = Icons.Filled.Bolt,
+                    checked = isBypassOn,
+                    enabled = isServiceOn,
+                    onCheckedChange = { checked ->
+                        isBypassOn = checked
+                        if (checked && isAutoCutOn) {
+                            isAutoCutOn = false
+                            scope.launch(Dispatchers.IO) { RootUtils.writeConfig("autocut.txt", "0") }
+                        }
+                        prefs.edit()
+                            .putBoolean("bypass_on", isBypassOn)
+                            .putBoolean("autocut_on", isAutoCutOn)
+                            .apply()
+                        scope.launch(Dispatchers.IO) {
+                            RootUtils.writeConfig("bypass.txt", if (checked) "on" else "off")
+                        }
+                    }
+                )
+
+                Spacer(Modifier.height(HoneySpacing.lg))
+                SectionLabel(text = "SYSTEM")
+                Spacer(Modifier.height(HoneySpacing.xs))
+
+                DeviceInfoCard(
+                    policyCount = cpuTelemetry.policyCount,
+                    enabled = isServiceOn
+                )
+
+                Spacer(Modifier.height(HoneySpacing.sm))
+
+                // How it works expandable card
+                Card(
+                    shape = HoneyShapes.card,
+                    colors = CardDefaults.cardColors(containerColor = tokens.surface),
+                    border = tokens.cardBorder,
+                    elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { aboutExpanded = !aboutExpanded }
+                ) {
+                    Column(modifier = Modifier.padding(HoneySpacing.md)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Info,
+                                contentDescription = null,
+                                tint = tokens.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(HoneySpacing.sm))
+                            Text(
+                                text = "How it works",
+                                style = HoneyTypography.cardTitle,
+                                color = tokens.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = if (aboutExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "Expand information",
+                                tint = tokens.textSecondary
+                            )
+                        }
+                        AnimatedVisibility(visible = aboutExpanded) {
+                            Column(
+                                modifier = Modifier.padding(top = HoneySpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(HoneySpacing.sm)
+                            ) {
+                                AboutItem(
+                                    title = "Device Optimization",
+                                    description = "Detects each CPU cluster dynamically via cpufreq policies, applies exact kHz percentage limits on standby, and restores every cluster to its own hardware bounds when the screen turns on."
+                                )
+                                AboutItem(
+                                    title = "Charge limit",
+                                    description = "Stops charging at the selected battery level and restores charging below it."
+                                )
+                                AboutItem(
+                                    title = "Bypass",
+                                    description = "Requests direct-power mode through supported kernel charging nodes."
+                                )
+                            }
+                        }
                     }
                 }
+
+                Spacer(Modifier.height(HoneySpacing.lg))
             }
         }
-
-        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -856,8 +846,6 @@ fun MainScreen(context: Context, prefs: SharedPreferences) {
 private fun GaugeCluster(
     battery: BatteryTelemetry,
     cpu: CpuTelemetry,
-    accent: Color,
-    gradient: List<Color>,
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "gaugeGradient")
     val rotation by infiniteTransition.animateFloat(
@@ -872,7 +860,7 @@ private fun GaugeCluster(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(HoneySpacing.sm)
     ) {
         val currentSign = if (battery.currentMa >= 0) "+" else ""
         GaugePod(
@@ -880,8 +868,6 @@ private fun GaugeCluster(
             progress = battery.capacity / 100f,
             valueText = "${battery.capacity}%",
             subText = "$currentSign${battery.currentMa} mA",
-            accent = accent,
-            gradient = gradient,
             rotation = rotation,
             modifier = Modifier.weight(1f)
         )
@@ -890,8 +876,6 @@ private fun GaugeCluster(
             progress = cpu.utilizationPercent / 100f,
             valueText = "${formatGhz(cpu.currentKhz)} GHz",
             subText = if (cpu.policyCount > 0) "${cpu.policyCount} clusters · max ${formatGhz(cpu.maxKhz)}" else "Reading sysfs...",
-            accent = accent,
-            gradient = gradient,
             rotation = rotation,
             modifier = Modifier.weight(1f)
         )
@@ -904,38 +888,37 @@ private fun GaugePod(
     progress: Float,
     valueText: String,
     subText: String,
-    accent: Color,
-    gradient: List<Color>,
     rotation: Float,
     modifier: Modifier = Modifier,
 ) {
+    val tokens = LocalHoneyTokens.current
     val animatedProgress by animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
         animationSpec = tween(durationMillis = 450),
         label = "gaugeValue"
     )
     Card(
-        shape = CardCornerShape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = HoneyShapes.card,
+        colors = CardDefaults.cardColors(containerColor = tokens.surface),
+        border = tokens.cardBorder,
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = modifier
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(HoneySpacing.md),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                letterSpacing = 1.2.sp
+                style = HoneyTypography.sectionLabel,
+                color = tokens.textMuted,
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(HoneySpacing.sm))
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.size(110.dp)
+                modifier = Modifier.size(112.dp)
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val strokeWidth = 10.dp.toPx()
@@ -944,7 +927,7 @@ private fun GaugePod(
                     val arcSize = Size(diameter, diameter)
 
                     drawArc(
-                        color = accent.copy(alpha = 0.14f),
+                        color = tokens.accentContainer,
                         startAngle = 135f,
                         sweepAngle = 270f,
                         useCenter = false,
@@ -954,7 +937,7 @@ private fun GaugePod(
                     )
                     rotate(degrees = rotation) {
                         drawArc(
-                            brush = Brush.sweepGradient(colors = gradient),
+                            brush = Brush.sweepGradient(colors = tokens.gaugeGradient),
                             startAngle = 135f - rotation,
                             sweepAngle = 270f * animatedProgress,
                             useCenter = false,
@@ -966,15 +949,15 @@ private fun GaugePod(
                 }
                 Text(
                     text = valueText,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    style = HoneyTypography.gaugeValue,
+                    color = tokens.textPrimary,
                 )
             }
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(HoneySpacing.xs))
             Text(
                 text = subText,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = HoneyTypography.caption,
+                color = tokens.textSecondary,
                 textAlign = TextAlign.Center
             )
         }
@@ -988,9 +971,9 @@ private fun GlassSlider(
     onValueChangeFinished: () -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
     steps: Int,
-    accent: Color,
     enabled: Boolean,
 ) {
+    val tokens = LocalHoneyTokens.current
     val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1f)
     val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
 
@@ -1036,7 +1019,7 @@ private fun GlassSlider(
             val cy = size.height / 2f
             val r = trackH / 2f
             drawLine(
-                color = Color(0xFFDDE5F0).copy(alpha = 0.65f),
+                color = tokens.outlineStrong,
                 start = Offset(r, cy),
                 end = Offset(size.width - r, cy),
                 strokeWidth = trackH,
@@ -1044,19 +1027,19 @@ private fun GlassSlider(
             )
             val thumbX = r + fraction * (size.width - 2f * r)
             drawLine(
-                color = accent,
+                color = tokens.accent,
                 start = Offset(r, cy),
                 end = Offset(thumbX, cy),
                 strokeWidth = trackH,
                 cap = StrokeCap.Round
             )
             drawCircle(
-                color = Color.White,
+                color = tokens.surface,
                 radius = 12.dp.toPx(),
                 center = Offset(thumbX, cy)
             )
             drawCircle(
-                color = accent,
+                color = tokens.accent,
                 radius = 12.dp.toPx(),
                 center = Offset(thumbX, cy),
                 style = Stroke(width = 2.5.dp.toPx())
@@ -1066,19 +1049,19 @@ private fun GlassSlider(
 }
 
 @Composable
-private fun SectionLabel(text: String, accent: Color) {
+private fun SectionLabel(text: String) {
+    val tokens = LocalHoneyTokens.current
     Text(
         text = text,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.Bold,
-        color = accent,
-        letterSpacing = 1.4.sp,
-        modifier = Modifier.padding(start = 6.dp, top = 4.dp)
+        style = HoneyTypography.sectionLabel,
+        color = tokens.sectionHeader,
+        modifier = Modifier.padding(start = HoneySpacing.xxs)
     )
 }
 
 @Composable
-private fun SettingValueRow(label: String, value: String, accent: Color) {
+private fun SettingValueRow(label: String, value: String) {
+    val tokens = LocalHoneyTokens.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1086,19 +1069,18 @@ private fun SettingValueRow(label: String, value: String, accent: Color) {
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            style = HoneyTypography.label,
+            color = tokens.textSecondary
         )
         Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = accent.copy(alpha = 0.14f)
+            shape = HoneyShapes.pill,
+            color = tokens.accentContainer
         ) {
             Text(
                 text = value,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = accent,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                style = HoneyTypography.value,
+                color = tokens.onAccentContainer,
+                modifier = Modifier.padding(horizontal = HoneySpacing.sm, vertical = HoneySpacing.xxs)
             )
         }
     }
@@ -1109,7 +1091,6 @@ private fun ToggleCard(
     title: String,
     subtitle: String,
     icon: ImageVector,
-    accent: Color,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
@@ -1117,53 +1098,62 @@ private fun ToggleCard(
     alwaysShowContent: Boolean = false,
     content: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
+    val tokens = LocalHoneyTokens.current
     Card(
-        shape = CardCornerShape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = HoneyShapes.card,
+        colors = CardDefaults.cardColors(containerColor = tokens.surface),
+        border = tokens.cardBorder,
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.5f)
     ) {
-        Column(modifier = Modifier.padding(18.dp)) {
+        Column(modifier = Modifier.padding(HoneySpacing.md)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = accent.copy(alpha = 0.15f),
-                    modifier = Modifier.size(42.dp)
+                    color = tokens.accentContainer,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = icon,
                             contentDescription = null,
-                            tint = accent,
-                            modifier = Modifier.size(22.dp)
+                            tint = tokens.accent,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
-                Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                Spacer(Modifier.width(HoneySpacing.sm))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+                        style = HoneyTypography.cardTitle,
+                        color = tokens.textPrimary,
                     )
                     Text(
                         text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        style = HoneyTypography.caption,
+                        color = tokens.textSecondary
                     )
                 }
+                Spacer(Modifier.width(HoneySpacing.xs))
                 Switch(
                     checked = checked,
                     onCheckedChange = onCheckedChange,
                     enabled = enabled,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
-                        checkedTrackColor = accent
+                        checkedTrackColor = tokens.accent,
+                        uncheckedThumbColor = tokens.textMuted,
+                        uncheckedTrackColor = tokens.surfaceSubtle,
+                        uncheckedBorderColor = tokens.outlineStrong,
                     )
                 )
             }
@@ -1177,26 +1167,26 @@ private fun ToggleCard(
 @Composable
 private fun DeviceInfoCard(
     policyCount: Int,
-    accent: Color,
     enabled: Boolean,
 ) {
+    val tokens = LocalHoneyTokens.current
     Card(
-        shape = CardCornerShape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        shape = HoneyShapes.card,
+        colors = CardDefaults.cardColors(containerColor = tokens.surface),
+        border = tokens.cardBorder,
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.65f)
     ) {
         Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(HoneySpacing.md),
+            verticalArrangement = Arrangement.spacedBy(HoneySpacing.xs)
         ) {
             Text(
                 text = "Device info",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = accent
+                style = HoneyTypography.cardTitle,
+                color = tokens.textPrimary,
             )
             InfoLine("Model", "${Build.MANUFACTURER} ${Build.MODEL}")
             InfoLine("Android", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
@@ -1208,35 +1198,42 @@ private fun DeviceInfoCard(
 
 @Composable
 private fun InfoLine(label: String, value: String) {
+    val tokens = LocalHoneyTokens.current
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(HoneySpacing.md)
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            style = HoneyTypography.caption,
+            color = tokens.textSecondary
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Medium
+            style = HoneyTypography.caption.copy(
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum"
+            ),
+            color = tokens.textPrimary,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f)
         )
     }
 }
 
 @Composable
 private fun AboutItem(title: String, description: String) {
-    Column {
+    val tokens = LocalHoneyTokens.current
+    Column(verticalArrangement = Arrangement.spacedBy(HoneySpacing.xxs)) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold
+            style = HoneyTypography.label,
+            color = tokens.textPrimary
         )
         Text(
             text = description,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            style = HoneyTypography.caption,
+            color = tokens.textSecondary
         )
     }
 }
